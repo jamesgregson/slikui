@@ -37,6 +37,26 @@ with slikui.App(320, 200) as ui:
     ...
 ```
 
+## Responding to the user
+
+Widgets report what the user did through callbacks. Pass any callable to the
+widget's `on_...` setter, or as a keyword argument when you add it:
+
+```python
+status = root.add(slikui.Label, "Not saved yet")
+root.add(slikui.Button, "Save", on_click=lambda: status.set_text("Saved"))
+
+root.add(slikui.Slider, range=(0, 100),
+         on_change=lambda v: status.set_text(f"Volume {int(v)}"))  # v: float
+
+root.add(slikui.Dropdown, items=["Small", "Medium", "Large"],
+         on_select=lambda i: status.set_text(f"Size {i}"))         # i: int
+```
+
+Callbacks run inside `ui.handle(event)`, when the event that triggers them
+is dispatched. [Callbacks](../guide/callbacks.md) lists every widget's
+callbacks, the arguments they receive, and when they fire.
+
 ## Driving it with events
 
 Build real `slikui.Event` values and push them through the real dispatch
@@ -91,6 +111,8 @@ importable without glfw or PyOpenGL, since the host is imported lazily.
 
 ## Next
 
+- [Callbacks](../guide/callbacks.md) - every widget's callbacks and what
+  they receive
 - [Python examples](../guide/examples.md) - the shipped demo suite and its
   four modes (headless, smoke, docs capture, live window)
 - [Python bindings reference](../reference/python-bindings.md) - App, events,

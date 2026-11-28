@@ -72,6 +72,27 @@ def test_popup_dismissal():
     assert ui.ctx.popup_count == 0
 
 
+def test_dropdown_keyboard_navigation():
+    ui, root = make_ui(220, 160)
+    dd = root.add(slikui.Dropdown, items=["A", "B", "C"])
+    picked = []
+    dd.on_select(picked.append)
+    ui.tick(0.0, 1 / 60)
+
+    ui.handle(slikui.key_press(slikui.Key.Tab))
+    assert ui.ctx.focused is dd and ui.ctx.focus_visible
+    ui.handle(slikui.key_press(slikui.Key.Down))  # closed: steps
+    assert dd.selected == 0 and picked == [0]
+
+    ui.handle(slikui.key_press(slikui.Key.Space))  # opens, focus in the list
+    assert dd.popup_list is not None
+    assert ui.ctx.focused is dd.popup_list
+    ui.handle(slikui.key_press(slikui.Key.Down))
+    ui.handle(slikui.key_press(slikui.Key.Enter))  # commits
+    assert dd.selected == 1 and picked == [0, 1]
+    assert ui.ctx.popup_count == 0 and ui.ctx.focused is dd
+
+
 def test_accordion_click_toggles():
     ui, root = make_ui(200, 300)
     acc = root.add(slikui.Accordion, gap=4)

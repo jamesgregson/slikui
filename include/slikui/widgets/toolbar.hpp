@@ -55,7 +55,9 @@ public:
     IconButton& set_icon_px(float px) { icon_px_ = px; return *this; }
     IconButton& on_click(std::function<void()> f) { on_click_ = std::move(f); return *this; }
 
-    bool focusable() const override { return true; }
+    // Off for decorative icons (SearchBox's magnifier): no Tab stop.
+    IconButton& set_focusable(bool on) { focusable_ = on; return *this; }
+    bool focusable() const override { return focusable_; }
 
     Size measure(const Constraints& c) override {
         return c.clamp({icon_px_ + pad_h_ * 2,
@@ -158,6 +160,7 @@ private:
     Anim hover_{0, 0, 15}, pressed_{0, 0, 25};
     bool armed_ = false;
     std::function<void()> on_click_;
+    bool focusable_ = true;
 };
 
 // ---------------------------------------------------------------------------

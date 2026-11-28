@@ -45,6 +45,8 @@ pip install slikui-python
 - [Getting started - C++](getting-started/cpp.md)
 - [Getting started - Python](getting-started/python.md)
 - [Core concepts](guide/core-concepts.md) - the frame loop
+- [Callbacks](guide/callbacks.md) - responding to clicks, edits and
+  selections, and what every callback receives
 - [Widget index](reference/index.md)
 
 Site contents are also available machine-readable at

@@ -18,6 +18,7 @@
 #include "slikui/render/sink.hpp"
 #include "slikui/widgets/env.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <string>
@@ -36,6 +37,9 @@ float theme_scale_of(const Context* ctx);
 // Defined in context.hpp: drop every Context reference (focus, hover, mouse
 // capture, press targets) to a widget that is being destroyed.
 void context_forget(Context* ctx, const Widget* w) noexcept;
+// Defined in context.hpp: true while focus rings should show (keyboard
+// navigation since the last mouse press - Context::focus_visible).
+bool context_focus_visible(const Context* ctx);
 // Defined in context.hpp: tell the context's sink a texture id is dead.
 void context_release_texture(Context* ctx, std::uint32_t id) noexcept;
 // Defined in context.hpp: attach a subtree to `ctx` (sets ctx, calls attached()).
@@ -145,7 +149,8 @@ public:
     virtual void paint_over(const PaintEnv&) const {}
 
     // Paints this widget and its visible subtree: paint, children (inside
-    // clip_rect), then paint_over.
+    // clip_rect), then paint_over, then - when it has keyboard focus and
+    // the Context shows focus (Context::focus_visible) - a focus ring.
     void paint_tree(const PaintEnv& env) const {
         if (!visible) return;
         paint(env);
@@ -164,6 +169,19 @@ public:
         }
         if (clip) env.list.pop_clip();
         paint_over(env);
+        if (focused && !draws_own_focus() && context_focus_visible(ctx))
+            paint_focus_ring(env);
+    }
+
+    // True for widgets whose own paint already shows focus (TextField's
+    // accent border): no focus ring is drawn over them.
+    virtual bool draws_own_focus() const { return false; }
+    // The keyboard focus ring: an accent outline just outside focus_rect().
+    virtual Rect focus_rect() const { return bounds; }
+    virtual void paint_focus_ring(const PaintEnv& env) const {
+        const float w = 2.f, gap = 1.f;
+        Rect r = focus_rect().inset(-(w + gap));
+        env.list.hollow_rect(r, env.theme.accent, w, env.theme.radius + w + gap);
     }
 
     // Children get the event first (topmost child first). Return true to
@@ -173,6 +191,14 @@ public:
     virtual void tick(Time) {}
 
     virtual bool focusable() const { return false; }
+    // Whether a click on a descendant focuses this widget (when nothing
+    // focusable lies between them). False for containers whose own focus
+    // means something narrower - a Splitter is focused for its divider, not
+    // for clicks anywhere in its panes.
+    virtual bool focus_on_child_click() const { return true; }
+    // F10 / Context::open_menu_bar: a menu bar opens its menu with keyboard
+    // focus on the title and returns true. Others return false.
+    virtual bool activate_menu_bar() { return false; }
 
     // Children marked expanding share leftover main-axis space (Spacer).
     // set_expand(true) opts any widget in - e.g. a ScrollArea or Splitter
@@ -347,6 +373,36 @@ public:
 // Common hit-test helper.
 inline bool hit(const Widget& w, Vec2 p) {
     return w.visible && w.bounds.contains(p);
+}
+
+// Row lists (ListView, TreeView, Table): the row a navigation key moves the
+// selection to, among `count` rows with `cur` selected (-1 = none) and
+// `page` rows on screen - Up/Down one row, Home/End the ends, PageUp/
+// PageDown a screenful, clamped. From no selection, every key but Up and
+// End lands on the first row. -1 when `k` is not a navigation key or there
+// are no rows.
+inline long list_key_target(Key k, long cur, long count, long page) {
+    if (count <= 0) return -1;
+    const long last = count - 1;
+    long to;
+    switch (k) {
+    case Key::Down:     to = cur < 0 ? 0 : cur + 1; break;
+    case Key::Up:       to = cur < 0 ? last : cur - 1; break;
+    case Key::Home:     to = 0; break;
+    case Key::End:      to = last; break;
+    case Key::PageDown: to = cur < 0 ? 0 : cur + std::max(page, 1L); break;
+    case Key::PageUp:   to = cur < 0 ? 0 : cur - std::max(page, 1L); break;
+    default:            return -1;
+    }
+    return std::clamp(to, 0L, last);
+}
+
+// Focus ring drawn just inside the part of `r` that is on screen - for
+// widgets that are often taller than the ScrollArea showing them (lists,
+// trees, tables), so all four sides stay visible.
+inline void paint_inner_focus_ring(const PaintEnv& env, Rect r) {
+    r = r.intersect(env.visible_rect).inset(1.f);
+    if (r.w > 0 && r.h > 0) env.list.hollow_rect(r, env.theme.accent, 2.f, 4.f);
 }
 
 } // namespace slikui

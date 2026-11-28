@@ -54,6 +54,21 @@ The capture below opens the **File** menu by simulating a click on it:
 | `Menu::add_checkable` | `(label, is_checked_fn, on_toggle_fn)` |
 | `Menu::add_submenu` | `(label) -> Menu&` |
 | `Menu::add_separator` | `()` |
+| `Menu::active_item` | `() -> MenuItem*` - the highlighted row (hover or keys), or null |
+| `Menu::highlight_first` / `highlight_last` | `()` - light the first / last enabled row |
+
+### Keyboard
+
+An open menu gets key presses (and typed text) before the focused widget,
+so it works the same whether it was opened by a click, a right-click or the
+keyboard. Focus does not move into it.
+
+| Where | Keys |
+|-------|------|
+| Open menu | Up/Down move the highlight (wrapping, skipping disabled rows and separators), Home/End jump to the ends, a letter jumps to the next row starting with it, Enter/Space choose, Right opens a submenu, Left closes it, Escape closes one level. Other keys are swallowed; Ctrl/Cmd chords still reach shortcuts |
+| MenuBar menu | as above, and at the top level Right/Left switch to the next/previous menu |
+| Anywhere | F10 opens the menu bar of the active window or modal dialog (the title used last), with the first row lit; when its menus close, focus returns where it was. F10 again closes. `Context::open_menu_bar()` does the same for other keys |
+| MenuBar title | the bar is a single Tab stop (the title last used); Left/Right move between titles, Down/Enter/Space open the menu with its first row lit, Up with its last |
 
 ## Context menus and global shortcuts
 

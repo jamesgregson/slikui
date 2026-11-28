@@ -217,7 +217,7 @@ class Vec2Pad : public Widget {
 public:
     explicit Vec2Pad(std::string widget_id = {}) : Widget(std::move(widget_id)) {}
 
-    Vec2Pad& set_value(Vec2 v, bool fire_callback = true) {
+    Vec2Pad& set_value(Vec2 v, bool fire_callback = false) {
         v = {std::clamp(v.x, min_.x, max_.x), std::clamp(v.y, min_.y, max_.y)};
         if (v == value_) return *this;
         value_ = v;
@@ -232,6 +232,10 @@ public:
         return *this;
     }
     Vec2Pad& on_change(std::function<void(Vec2)> f) { on_change_ = std::move(f); return *this; }
+
+    // Keyboard (when focused): the arrow keys nudge the point by 1% of the
+    // range (Shift: 10%); Up raises y.
+    bool focusable() const override { return true; }
 
     Size measure(const Constraints& c) override { return c.clamp({120.f, 120.f}); }
 
@@ -252,13 +256,13 @@ public:
             if (e.button == MouseLeft && enabled && bounds.contains(e.pos)) {
                 ctx->capture_mouse(this);
                 dragging_ = true;
-                set_value(to_value(e.pos));
+                set_value(to_value(e.pos), true);
                 return true;
             }
             return false;
         case Event::Type::MouseMove:
             if (dragging_) {
-                set_value(to_value(e.pos));
+                set_value(to_value(e.pos), true);
                 return true;
             }
             return false;
@@ -269,6 +273,18 @@ public:
                 return true;
             }
             return false;
+        case Event::Type::KeyPress: {
+            if (!focused || !enabled) return false;
+            const float k = (e.mods & ModShift) ? .1f : .01f;
+            const float dx = (max_.x - min_.x) * k, dy = (max_.y - min_.y) * k;
+            switch (e.key) {
+            case Key::Left:  set_value({value_.x - dx, value_.y}, true); return true;
+            case Key::Right: set_value({value_.x + dx, value_.y}, true); return true;
+            case Key::Down:  set_value({value_.x, value_.y - dy}, true); return true;
+            case Key::Up:    set_value({value_.x, value_.y + dy}, true); return true;
+            default:         return false;
+            }
+        }
         default:
             return false;
         }
@@ -331,26 +347,43 @@ public:
         visible_valid_ = false;
         return *this;
     }
-    TreeView& set_expanded(size_t index, bool open) {
+    TreeView& set_expanded(size_t index, bool open, bool fire_callback = false) {
         if (index < expanded_.size() && expanded_[index] != open) {
             expanded_[index] = open;
             visible_valid_ = false;
+            if (fire_callback && on_toggle_) on_toggle_(index, open);
         }
         return *this;
     }
     bool expanded(size_t index) const {
         return index < expanded_.size() && expanded_[index];
     }
-    TreeView& set_selected(long index) { selected_ = index; return *this; }
+    TreeView& set_selected(long index, bool fire_callback = false) {
+        const bool changed = index != selected_;
+        selected_ = index;
+        if (fire_callback && changed && index >= 0 && size_t(index) < rows_.size() && on_select_)
+            on_select_(size_t(index));
+        return *this;
+    }
     long selected() const { return selected_; }
     size_t visible_count() const {
         refresh_visible();
         return visible_.size();
     }
     TreeView& on_select(std::function<void(size_t)> f) { on_select_ = std::move(f); return *this; }
-    // An arrow click opened (true) or closed (false) row `index`. Not called
-    // for set_expanded / set_rows.
+    // An arrow click or Left/Right key opened (true) or closed (false) row
+    // `index`. Not called for set_expanded / set_rows.
     TreeView& on_toggle(std::function<void(size_t, bool)> f) { on_toggle_ = std::move(f); return *this; }
+    // Double-click on a row (after its on_select), or Enter / Space on the
+    // selection.
+    TreeView& on_activate(std::function<void(size_t)> f) { on_activate_ = std::move(f); return *this; }
+
+    // Keyboard (when focused): Up/Down move through the visible rows,
+    // Home/End and PageUp/PageDown jump; Right opens a closed row or steps
+    // into an open one's first child, Left closes an open row or steps to
+    // the parent; Enter/Space fire on_activate. Moves fire on_select and
+    // scroll the row into view.
+    bool focusable() const override { return true; }
 
     // Fixed natural width (logical px), so no label is measured; 0 (the
     // default) = widest visible row, measured as rows first become visible.
@@ -382,6 +415,7 @@ public:
                                          float(visible_.size())));
         size_t last = size_t(std::clamp(std::ceil((vis.bottom() - bounds.y) / rh), 0.f,
                                         float(visible_.size())));
+        page_rows_ = std::max(1L, long(bounds.intersect(vis).h / rh));
         for (size_t vi = first; vi < last; ++vi) {
             size_t i = visible_[vi];
             const Row& r = rows_[i];
@@ -437,9 +471,16 @@ public:
             }
             selected_ = long(i);
             if (on_select_) on_select_(i);
+            if (e.clicks == 2 && on_activate_) on_activate_(i);
             return true;
         }
+        if (e.type == Event::Type::KeyPress && focused && enabled && !rows_.empty())
+            return on_key(e);
         return false;
+    }
+
+    void paint_focus_ring(const PaintEnv& env) const override {
+        paint_inner_focus_ring(env, bounds);
     }
 
     const char* widget_type() const override { return "TreeView"; }
@@ -459,6 +500,64 @@ public:
     void theme_changed() override { metrics_scale_ = 0; } // scale/font may have changed
 
 private:
+    // Position of the selection among the visible rows; a selection hidden
+    // under a collapsed ancestor counts as that ancestor. -1 = none.
+    long selected_visible() const {
+        refresh_visible();
+        if (selected_ < 0 || size_t(selected_) >= rows_.size()) return -1;
+        for (long i = selected_; i >= 0; --i)
+            if (vis_pos_[size_t(i)] >= 0) return vis_pos_[size_t(i)];
+        return -1;
+    }
+    void select_row(size_t i) {
+        if (long(i) != selected_) {
+            selected_ = long(i);
+            if (on_select_) on_select_(i);
+        }
+        if (ctx) ctx->reveal_rect(*this, row_rect(i));
+    }
+    void toggle_row(size_t i, bool open) {
+        expanded_[i] = open;
+        visible_valid_ = false;
+        if (on_toggle_) on_toggle_(i, open);
+    }
+    bool on_key(const Event& e) {
+        const long vi = selected_visible();
+        long to = list_key_target(e.key, vi, long(visible_.size()), page_rows_);
+        if (to >= 0) {
+            select_row(visible_[size_t(to)]);
+            return true;
+        }
+        if (vi < 0) return false;
+        const size_t i = visible_[size_t(vi)];
+        const Row& r = rows_[i];
+        switch (e.key) {
+        case Key::Right:
+            if (r.expandable && !expanded_[i]) toggle_row(i, true);
+            else if (r.expandable && size_t(vi) + 1 < visible_.size() &&
+                     rows_[visible_[size_t(vi) + 1]].depth > r.depth)
+                select_row(visible_[size_t(vi) + 1]); // first child
+            return true;
+        case Key::Left:
+            if (r.expandable && expanded_[i]) {
+                toggle_row(i, false);
+            } else {
+                for (long k = vi - 1; k >= 0; --k) // parent: nearest shallower row above
+                    if (rows_[visible_[size_t(k)]].depth < r.depth) {
+                        select_row(visible_[size_t(k)]);
+                        break;
+                    }
+            }
+            return true;
+        case Key::Enter:
+        case Key::Space:
+            if (on_activate_) on_activate_(i);
+            return true;
+        default:
+            return false;
+        }
+    }
+
     float row_height() const { return 24.f; }
     long row_at(float y) const {
         refresh_visible();
@@ -536,7 +635,8 @@ private:
     float fixed_w_ = 0;
     long selected_ = -1;
     long hovered_ = -1;
-    std::function<void(size_t)> on_select_;
+    mutable long page_rows_ = 10; // rows on screen, from the last paint
+    std::function<void(size_t)> on_select_, on_activate_;
     std::function<void(size_t, bool)> on_toggle_;
 };
 
@@ -565,9 +665,31 @@ public:
         metrics_valid_ = false;
         return *this;
     }
-    Table& set_selected(long index) { selected_ = index; return *this; }
+    Table& set_selected(long index, bool fire_callback = false) {
+        const bool changed = index != selected_;
+        selected_ = index;
+        if (fire_callback && changed && index >= 0 && size_t(index) < rows_.size() && on_select_)
+            on_select_(size_t(index));
+        return *this;
+    }
     long selected() const { return selected_; }
     Table& on_select(std::function<void(size_t)> f) { on_select_ = std::move(f); return *this; }
+    // Double-click on a row (after its on_select), or Enter / Space on the
+    // selection.
+    Table& on_activate(std::function<void(size_t)> f) { on_activate_ = std::move(f); return *this; }
+
+    // Absolute rect of row `index` in the current layout (empty if out of
+    // range) - e.g. ScrollArea::scroll_to(table.row_rect(i)).
+    Rect row_rect(size_t index) const {
+        if (index >= rows_.size()) return {};
+        return {bounds.x, bounds.y + header_height() + float(index) * row_height(),
+                bounds.w, row_height()};
+    }
+
+    // Keyboard (when focused): Up/Down, Home/End and PageUp/PageDown move
+    // the row selection (firing on_select and scrolling the row into view);
+    // Enter/Space fire on_activate.
+    bool focusable() const override { return true; }
 
     Size measure(const Constraints& c) override {
         refresh_metrics();
@@ -590,6 +712,7 @@ public:
         float top = bounds.y + header_height(), rh = row_height(), n = float(rows_.size());
         size_t first = size_t(std::clamp(std::floor((env.visible_rect.y - top) / rh), 0.f, n));
         size_t last = size_t(std::clamp(std::ceil((env.visible_rect.bottom() - top) / rh), 0.f, n));
+        page_rows_ = std::max(1L, long(bounds.intersect(env.visible_rect).h / rh) - 1);
         for (size_t r = first; r < last; ++r) {
             float y = top + float(r) * rh;
             if (long(r) == selected_) {
@@ -616,10 +739,34 @@ public:
             if (r >= 0) {
                 selected_ = r;
                 if (on_select_) on_select_(size_t(r));
+                if (e.clicks == 2 && on_activate_) on_activate_(size_t(r));
+                return true;
+            }
+        }
+        if (e.type == Event::Type::KeyPress && focused && enabled && !rows_.empty()) {
+            long to = list_key_target(e.key, selected_, long(rows_.size()), page_rows_);
+            if (to >= 0) {
+                if (to != selected_) {
+                    selected_ = to;
+                    if (on_select_) on_select_(size_t(to));
+                }
+                // Row 0 reveals the header with it (Home shows the top).
+                if (ctx) ctx->reveal_rect(*this, to == 0 ? Rect{bounds.x, bounds.y, bounds.w,
+                                                               header_height() + row_height()}
+                                                         : row_rect(size_t(to)));
+                return true;
+            }
+            if ((e.key == Key::Enter || e.key == Key::Space) && selected_ >= 0 &&
+                size_t(selected_) < rows_.size()) {
+                if (on_activate_) on_activate_(size_t(selected_));
                 return true;
             }
         }
         return false;
+    }
+
+    void paint_focus_ring(const PaintEnv& env) const override {
+        paint_inner_focus_ring(env, {bounds.x, bounds.y, std::fmin(grid_w_, bounds.w), bounds.h});
     }
 
     const char* widget_type() const override { return "Table"; }
@@ -694,7 +841,8 @@ private:
     mutable float grid_w_ = 0;
     mutable bool metrics_valid_ = false;
     long selected_ = -1, hovered_ = -1;
-    std::function<void(size_t)> on_select_;
+    mutable long page_rows_ = 10; // rows on screen, from the last paint
+    std::function<void(size_t)> on_select_, on_activate_;
 };
 
 // ---------------------------------------------------------------------------

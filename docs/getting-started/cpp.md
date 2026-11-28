@@ -38,6 +38,30 @@ int main() {
 ![The same tree, rendered headless by the capture tool - the software backend
 consumes the identical DrawList the GL sink gets](../images/hello.png)
 
+## Responding to the user
+
+Widgets report what the user did through callbacks. Pass a function to the
+widget's `on_...` setter; it runs inside `window.poll_events()` (which calls
+`ctx.handle`) when the user acts:
+
+```cpp
+auto& status = root.add<slikui::Label>("Not saved yet");
+root.add<slikui::Button>("Save").on_click([&] {
+    status.set_text("Saved");
+});
+root.add<slikui::Slider>().set_range(0, 100).on_change([&](float v) {
+    status.set_text("Volume " + std::to_string(int(v)));
+});
+root.add<slikui::Dropdown>()
+    .set_items({"Small", "Medium", "Large"})
+    .on_select([&](size_t index) { status.set_text("Size " + std::to_string(index)); });
+```
+
+The lambdas capture `status` by reference, which is fine: widgets live as
+long as the tree. Anything else a callback captures must outlive the widget
+too. [Callbacks](../guide/callbacks.md) lists every widget's callbacks, the
+arguments they receive, and when they fire.
+
 ## Headless - raw pixels
 
 The software backend needs no window or GPU: it antialiases into an owned or
@@ -76,6 +100,8 @@ they compile to nothing.
 
 ## Next
 
+- [Callbacks](../guide/callbacks.md) - every widget's callbacks and what
+  they receive
 - [Core concepts](../guide/core-concepts.md) - the frame loop in detail
 - [Widget index](../reference/index.md) - everything you can put on screen
 - [Building the demos](../development.md) - cmake targets, the gallery,

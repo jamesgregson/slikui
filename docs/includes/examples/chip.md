@@ -25,6 +25,9 @@ class Chip(slikui.Widget):
     def focusable(self):
         return True
 
+    def draws_own_focus(self):
+        return True  # paint() shows focus; no built-in ring on top
+
     def on_event(self, e):
         if e.type in (T.FocusGained, T.FocusLost):
             if self.on_focus:

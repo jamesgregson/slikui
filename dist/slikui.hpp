@@ -7106,6 +7106,13 @@ struct PlacedGlyph {
 
 // One laid-out line. Glyphs [first, last) belong to it; it covers source
 // bytes [byte_begin, byte_end) - including a terminating '\n', if any.
+// Slack (raster px) when deciding whether text fits a width: a widget that
+// sizes itself from text_size() and then lays the text out in that width
+// gets the width back through float round trips (/ scale, + padding,
+// - padding, * scale) and can land a few millionths short. Without slack
+// such exact fits would wrap or elide ("Library" -> "Libr...").
+inline constexpr float kFitSlack = 0.01f;
+
 struct TextLine {
     float baseline = 0;       // y of the baseline in layout space
     float width = 0;          // advance width, trailing spaces excluded
@@ -7411,7 +7418,7 @@ public:
             if (prev) next_x += self.kern_index(prev, gi, px);
             next_x += self.glyph_index(gi, px, synth).advance;
 
-            if (max_width > 0 && next_x > max_width && cp != ' ' && pen_x > 0) {
+            if (max_width > 0 && next_x > max_width + kFitSlack && cp != ' ' && pen_x > 0) {
                 wrap(byte);
             }
             place(cp, gi, byte);
@@ -7825,7 +7832,8 @@ inline void emit_layout(DrawList& list, const TextLayout& lay, Vec2 top_left, fl
 inline TextLayout layout_fitted(const Font& font, std::string_view s, float px, float wrap,
                                 float ellipsis_w, std::uint8_t flags) {
     TextLayout lay = font.layout(s, px, wrap, flags);
-    if (ellipsis_w <= 0 || wrap > 0 || lay.lines.size() != 1 || lay.lines[0].width <= ellipsis_w)
+    if (ellipsis_w <= 0 || wrap > 0 || lay.lines.size() != 1 ||
+        lay.lines[0].width <= ellipsis_w + kFitSlack)
         return lay;
     std::string_view ell = font.has_glyph(0x2026) ? std::string_view("\xE2\x80\xA6") : "...";
     float ew = font.measure_width(ell, px, flags);
@@ -9936,6 +9944,7 @@ inline void paint_text(const PaintEnv& env, const text::TextLayout& lay, Vec2 to
 // (already included above: slikui/render/sink.hpp)
 // (already included above: slikui/widgets/env.hpp)
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <string>
@@ -9954,6 +9963,9 @@ float theme_scale_of(const Context* ctx);
 // Defined in context.hpp: drop every Context reference (focus, hover, mouse
 // capture, press targets) to a widget that is being destroyed.
 void context_forget(Context* ctx, const Widget* w) noexcept;
+// Defined in context.hpp: true while focus rings should show (keyboard
+// navigation since the last mouse press - Context::focus_visible).
+bool context_focus_visible(const Context* ctx);
 // Defined in context.hpp: tell the context's sink a texture id is dead.
 void context_release_texture(Context* ctx, std::uint32_t id) noexcept;
 // Defined in context.hpp: attach a subtree to `ctx` (sets ctx, calls attached()).
@@ -10063,7 +10075,8 @@ public:
     virtual void paint_over(const PaintEnv&) const {}
 
     // Paints this widget and its visible subtree: paint, children (inside
-    // clip_rect), then paint_over.
+    // clip_rect), then paint_over, then - when it has keyboard focus and
+    // the Context shows focus (Context::focus_visible) - a focus ring.
     void paint_tree(const PaintEnv& env) const {
         if (!visible) return;
         paint(env);
@@ -10082,6 +10095,19 @@ public:
         }
         if (clip) env.list.pop_clip();
         paint_over(env);
+        if (focused && !draws_own_focus() && context_focus_visible(ctx))
+            paint_focus_ring(env);
+    }
+
+    // True for widgets whose own paint already shows focus (TextField's
+    // accent border): no focus ring is drawn over them.
+    virtual bool draws_own_focus() const { return false; }
+    // The keyboard focus ring: an accent outline just outside focus_rect().
+    virtual Rect focus_rect() const { return bounds; }
+    virtual void paint_focus_ring(const PaintEnv& env) const {
+        const float w = 2.f, gap = 1.f;
+        Rect r = focus_rect().inset(-(w + gap));
+        env.list.hollow_rect(r, env.theme.accent, w, env.theme.radius + w + gap);
     }
 
     // Children get the event first (topmost child first). Return true to
@@ -10091,6 +10117,14 @@ public:
     virtual void tick(Time) {}
 
     virtual bool focusable() const { return false; }
+    // Whether a click on a descendant focuses this widget (when nothing
+    // focusable lies between them). False for containers whose own focus
+    // means something narrower - a Splitter is focused for its divider, not
+    // for clicks anywhere in its panes.
+    virtual bool focus_on_child_click() const { return true; }
+    // F10 / Context::open_menu_bar: a menu bar opens its menu with keyboard
+    // focus on the title and returns true. Others return false.
+    virtual bool activate_menu_bar() { return false; }
 
     // Children marked expanding share leftover main-axis space (Spacer).
     // set_expand(true) opts any widget in - e.g. a ScrollArea or Splitter
@@ -10265,6 +10299,36 @@ public:
 // Common hit-test helper.
 inline bool hit(const Widget& w, Vec2 p) {
     return w.visible && w.bounds.contains(p);
+}
+
+// Row lists (ListView, TreeView, Table): the row a navigation key moves the
+// selection to, among `count` rows with `cur` selected (-1 = none) and
+// `page` rows on screen - Up/Down one row, Home/End the ends, PageUp/
+// PageDown a screenful, clamped. From no selection, every key but Up and
+// End lands on the first row. -1 when `k` is not a navigation key or there
+// are no rows.
+inline long list_key_target(Key k, long cur, long count, long page) {
+    if (count <= 0) return -1;
+    const long last = count - 1;
+    long to;
+    switch (k) {
+    case Key::Down:     to = cur < 0 ? 0 : cur + 1; break;
+    case Key::Up:       to = cur < 0 ? last : cur - 1; break;
+    case Key::Home:     to = 0; break;
+    case Key::End:      to = last; break;
+    case Key::PageDown: to = cur < 0 ? 0 : cur + std::max(page, 1L); break;
+    case Key::PageUp:   to = cur < 0 ? 0 : cur - std::max(page, 1L); break;
+    default:            return -1;
+    }
+    return std::clamp(to, 0L, last);
+}
+
+// Focus ring drawn just inside the part of `r` that is on screen - for
+// widgets that are often taller than the ScrollArea showing them (lists,
+// trees, tables), so all four sides stay visible.
+inline void paint_inner_focus_ring(const PaintEnv& env, Rect r) {
+    r = r.intersect(env.visible_rect).inset(1.f);
+    if (r.w > 0 && r.h > 0) env.list.hollow_rect(r, env.theme.accent, 2.f, 4.f);
 }
 
 } // namespace slikui
@@ -10477,6 +10541,8 @@ public:
         tooltip_dismissed_ = false;
         hover_since_ = -1;
         inside_press_ = false;
+        focus_visible_ = false;
+        menu_bar_ = menu_return_ = nullptr;
         popups_.clear();  // popup widgets may hold callbacks
         dialogs_.clear(); // dialog entries (owned dialogs move to closing_)
         toasts_.clear();  // owned toast widgets
@@ -10493,12 +10559,48 @@ public:
         {
             Busy busy(*this); // focus notifications flush when this closes
             handle_event(e);
+            end_menu_session_if_closed();
         }
         flush_closing();
     }
 
+    // Open the menu bar of the active layer (the topmost modal dialog, else
+    // the tree) from the keyboard: its menu opens with the first row
+    // highlighted and focus on the title. When the menus close again - an
+    // item chosen, Escape, a click elsewhere - focus returns to where it
+    // was. F10 calls this; apps may bind other keys to it (e.g. a bare Alt
+    // press, which hosts don't report as a key). False when the layer has
+    // no visible menu bar.
+    bool open_menu_bar() {
+        Busy busy(*this);
+        Widget* layer = topmost_modal();
+        if (!layer) layer = root_.get();
+        if (!layer) return false;
+        Widget* back = focused_;
+        Widget* bar = find_menu_bar(*layer);
+        if (!bar) return false;
+        focus_visible_ = true;
+        menu_bar_ = bar;
+        menu_return_ = back && !inside(back, bar) ? back : nullptr;
+        return true;
+    }
+
     Widget* focused() { return focused_; }
     Widget* hovered() { return hover_; }
+
+    // True while focus should be drawn (a focus ring): from keyboard
+    // navigation (Tab, arrows, Home/End, PageUp/PageDown) until the next
+    // mouse press. Clicking a widget focuses it without a ring, like
+    // :focus-visible on the web. Apps may set it, e.g. after focusing a
+    // field in code for a keyboard user.
+    bool focus_visible() const { return focus_visible_; }
+    void set_focus_visible(bool v) { focus_visible_ = v; }
+
+    // Scroll every scrolling ancestor of `w` so `r` (absolute, usually part
+    // of `w`) is in view - e.g. a list keeping its keyboard selection visible.
+    void reveal_rect(Widget& w, Rect r) {
+        for (Widget* p = w.parent; p; p = p->parent) r.y -= p->scroll_into_view(r);
+    }
 
     // Moves keyboard focus. The widget losing focus receives FocusLost and
     // the one gaining it FocusGained (no bubbling). Notifications are queued
@@ -10532,6 +10634,7 @@ public:
 private:
     void tick_pass(Time t) {
         now_ = t.now;
+        end_menu_session_if_closed(); // menus closed by app code between events
         if (!(theme_ == seen_theme_)) { // zoom, preset, palette edit
             seen_theme_ = theme_;
             if (root_) root_->theme_changed_tree();
@@ -10574,12 +10677,13 @@ public:
         DrawList list;
         const PaintEnv env{list, theme_, fonts_.body(), &fonts_, {0, 0, frame_.x, frame_.y}};
         if (clear) list.rect({0, 0, frame_.x, frame_.y}, theme_.background);
+        // Layers, bottom to top: tree, toasts, modal dim, dialogs, popups.
         if (root_) root_->paint_tree(env);
-        for (auto& p : popups_) p.widget->paint_tree(env);
         for (auto& ts : toasts_) ts.widget->paint_tree(env);
-        if (Widget* modal = topmost_modal()) // dim everything under dialogs
+        if (topmost_modal()) // dim everything under dialogs
             list.rect({0, 0, frame_.x, frame_.y}, Color::black().faded(.45f));
         for (auto& d : dialogs_) d.widget->paint_tree(env);
+        for (auto& p : popups_) p.widget->paint_tree(env);
         // After painting: widgets that lay out text in paint() (Slider's
         // value) rasterize new glyphs into the atlas there, and the sink
         // must see them this frame, not the next.
@@ -10590,12 +10694,18 @@ public:
 
     // --- popups ---
     //
-    // Popups float above the tree and are dismissed by clicking outside,
+    // Popups float above the tree - and above dialogs, so a Dropdown or
+    // popover opened inside a dialog shows over it - and are dismissed by
+    // clicking outside,
     // Escape (topmost only), or FocusLost. They form a stack - a submenu is
     // pushed above its parent menu - and clicks are resolved against the
     // topmost popup containing the cursor: everything above it closes, the
     // popup itself stays (unless the click lands outside every popup, which
     // closes the whole stack).
+    //
+    // Closing a popup that holds keyboard focus hands focus back to the
+    // widget focused when it opened (a Dropdown opened from the keyboard,
+    // Escape out of its list: focus is on the Dropdown again).
     //
     // Two ownership flavors: owned popups (tooltips, Dropdown) are destroyed
     // by Context on close; borrowed popups (Menu) stay owned by the caller and
@@ -10604,12 +10714,14 @@ public:
         Widget::WidgetPtr owned(w.release());
         Widget& ref = *owned;
         popups_.push_back(Popup{std::move(owned), &ref, nullptr, pos, PopupDir::Below});
+        popups_.back().restore_focus = focused_;
         attach_tree(ref);
         layout_popup(popups_.back());
         return ref;
     }
     Widget& push_popup(Widget& w, Vec2 pos) {
         popups_.push_back(Popup{nullptr, &w, nullptr, pos, PopupDir::Below});
+        popups_.back().restore_focus = focused_;
         attach_tree(w);
         layout_popup(popups_.back());
         return w;
@@ -10620,12 +10732,14 @@ public:
         Widget::WidgetPtr owned(w.release());
         Widget& ref = *owned;
         popups_.push_back(Popup{std::move(owned), &ref, &anchor, {}, dir});
+        popups_.back().restore_focus = focused_;
         attach_tree(ref);
         layout_popup(popups_.back());
         return ref;
     }
     Widget& push_popup(Widget& w, Widget& anchor, PopupDir dir) {
         popups_.push_back(Popup{nullptr, &w, &anchor, {}, dir});
+        popups_.back().restore_focus = focused_;
         attach_tree(w);
         layout_popup(popups_.back());
         return w;
@@ -10678,12 +10792,18 @@ public:
 
     // --- dialogs ---
     //
-    // Floating shell windows ABOVE the popup layer (Dialog, MessageBox,
-    // FileBrowser - widgets/dialogs.hpp). Borrowed entries are app-owned and
-    // must outlive their stay; owned entries are destroyed on close. A modal
-    // dialog dims the app and traps presses outside it.
+    // Floating shell windows above the tree and toasts, below popups
+    // (Dialog, MessageBox, FileBrowser - widgets/shells.hpp). Borrowed
+    // entries are app-owned and must outlive their stay; owned entries are
+    // destroyed on close. A modal dialog dims the app and traps presses
+    // outside it (and outside the popups opened over it).
+    //
+    // Opening or closing a dialog closes the popup stack: a menu or popover
+    // that opened the dialog would otherwise sit above it, and a popup
+    // opened from inside a closing dialog would outlive it.
     template <class D>
     Widget& open_dialog(std::unique_ptr<D> d) {
+        close_popups();
         D& ref = *d; // D is complete at the call site
         Widget::WidgetPtr owned(d.release());
         dialogs_.push_back(DialogEntry{std::move(owned), &ref, ref.modal()});
@@ -10694,6 +10814,7 @@ public:
     // Borrowed flavor: the app keeps the dialog alive (like Menu).
     template <class D>
     Widget& open_dialog(D& d) {
+        close_popups();
         dialogs_.push_back(DialogEntry{nullptr, &d, d.modal()});
         attach_tree(d);
         layout_dialog(dialogs_.back());
@@ -10703,6 +10824,7 @@ public:
         Busy busy(*this);
         for (size_t i = dialogs_.size(); i-- > 0;) {
             if (dialogs_[i].widget == &d) {
+                close_popups();
                 if (focused_ && inside(focused_, dialogs_[i].widget))
                     set_focus(nullptr);
                 focus_notes_.push_back({dialogs_[i].widget, Event::Type::PopupClosed});
@@ -10743,7 +10865,8 @@ public:
     // Transient corner notices: pushed owned, stacked upward from the
     // bottom-right corner (newest at the bottom), removed automatically after
     // `seconds` (measured from the last tick's time). Toasts are their own
-    // layer - painted above popups, below dialogs - and are passive: never
+    // layer - painted above the tree, below dialogs and popups - and are
+    // passive: never
     // hit-tested, so clicks, hover and wheel pass through to what is under
     // them, and they neither close nor are closed by the popup stack.
     Widget& push_toast(std::unique_ptr<Widget> w, double seconds) {
@@ -10867,6 +10990,7 @@ private:
         Vec2 pos;
         PopupDir dir = PopupDir::Below;
         std::shared_ptr<void> hold; // see hold_while_open
+        Widget* restore_focus = nullptr; // focused when pushed (see retire_popup)
     };
 
     static bool inside(Widget* w, Widget* root) {
@@ -10946,12 +11070,16 @@ private:
             if (t == w) t = nullptr;
         for (auto& n : focus_notes_)
             if (n.widget == w) n.widget = nullptr;
+        if (menu_bar_ == w) menu_bar_ = nullptr;
+        if (menu_return_ == w) menu_return_ = nullptr;
         // A popup anchored to it stays where it is, unanchored.
-        for (auto& p : popups_)
+        for (auto& p : popups_) {
             if (p.anchor == w) {
                 p.anchor = nullptr;
                 p.pos = {p.widget->bounds.x, p.widget->bounds.y};
             }
+            if (p.restore_focus == w) p.restore_focus = nullptr;
+        }
     }
     friend void context_forget(Context* ctx, const Widget* w) noexcept;
     friend bool context_detach(Context* ctx, Widget& w);
@@ -10970,6 +11098,15 @@ private:
     friend void context_attach(Context* ctx, Widget& w);
 
     static size_t key_index(Key k) { return size_t(k) & 0xFF; }
+    static bool is_navigation_key(Key k) {
+        switch (k) {
+        case Key::Up: case Key::Down: case Key::Left: case Key::Right:
+        case Key::Home: case Key::End: case Key::PageUp: case Key::PageDown:
+            return true;
+        default:
+            return false;
+        }
+    }
 
     // Topmost widget under `pos`, ignoring mouse capture.
     Widget* hit_test_uncaptured(Vec2 pos) {
@@ -11033,11 +11170,16 @@ private:
         if (k + 1 < long(popups_.size())) popups_.resize(size_t(k + 1));
     }
 
-    // A popup is leaving the stack: drop focus inside it, queue its
-    // PopupClosed, and defer an owned popup's destruction past that
-    // notification (closing_ is cleared after the notes flush).
+    // A popup is leaving the stack: move focus inside it back to where it
+    // was when the popup opened, queue its PopupClosed, and defer an owned
+    // popup's destruction past that notification (closing_ is cleared after
+    // the notes flush).
     void retire_popup(Popup& p) {
-        if (focused_ && inside(focused_, p.widget)) set_focus(nullptr);
+        if (focused_ && inside(focused_, p.widget)) {
+            Widget* back = p.restore_focus;
+            if (back && (inside(back, p.widget) || !on_screen_tree(back))) back = nullptr;
+            set_focus(back);
+        }
         focus_notes_.push_back({p.widget, Event::Type::PopupClosed});
         if (p.owned) closing_.push_back(std::move(p.owned));
         if (p.hold) closing_holds_.push_back({p.widget, std::move(p.hold)});
@@ -11185,13 +11327,13 @@ private:
 
     Widget* hit_test(Vec2 pos) {
         if (mouse_capture_) return mouse_capture_;
-        for (auto it = dialogs_.rbegin(); it != dialogs_.rend(); ++it)
-            if (Widget* w = hit_test_in(*it->widget, pos)) return w;
         for (auto it = popups_.rbegin(); it != popups_.rend(); ++it) {
-            // Popups float above the root tree; the topmost one wins so a
-            // submenu overlapping its parent menu gets the click.
+            // Popups float above dialogs and the root tree; the topmost one
+            // wins so a submenu overlapping its parent menu gets the click.
             if (Widget* w = hit_test_in(*it->widget, pos)) return w;
         }
+        for (auto it = dialogs_.rbegin(); it != dialogs_.rend(); ++it)
+            if (Widget* w = hit_test_in(*it->widget, pos)) return w;
         return root_ ? hit_test_in(*root_, pos) : nullptr;
     }
 
@@ -11229,14 +11371,28 @@ private:
         return w.bounds.contains(pos) ? &w : nullptr;
     }
 
+    // The widget a click on `w` focuses: `w` itself, or the nearest
+    // focusable ancestor that takes focus from child clicks.
     Widget* nearest_focusable(Widget* w) {
-        while (w && !w->focusable()) w = w->parent;
-        return w;
+        if (w && w->focusable()) return w;
+        for (w = w ? w->parent : nullptr; w; w = w->parent)
+            if (w->focusable()) return w->focus_on_child_click() ? w : nullptr;
+        return nullptr;
     }
 
     void cycle_focus(bool backwards) {
+        // Tab order follows the layers: tree, dialogs, popups. A modal
+        // dialog confines it to itself, the dialogs above it and the popups.
         std::vector<Widget*> focusables;
-        collect_focusables(root_.get(), focusables);
+        size_t first_dialog = 0;
+        for (size_t i = dialogs_.size(); i-- > 0;)
+            if (dialogs_[i].modal) {
+                first_dialog = i;
+                break;
+            }
+        if (!topmost_modal()) collect_focusables(root_.get(), focusables);
+        for (size_t i = first_dialog; i < dialogs_.size(); ++i)
+            collect_focusables(dialogs_[i].widget, focusables);
         for (auto& p : popups_) collect_focusables(p.widget, focusables);
         if (focusables.empty()) return;
         const size_t n = focusables.size();
@@ -11246,16 +11402,14 @@ private:
         size_t next;
         if (backwards) next = cur == n ? n - 1 : (cur + n - 1) % n;
         else next = cur == n ? 0 : (cur + 1) % n;
+        focus_visible_ = true;
         set_focus(focusables[next]);
         reveal(focusables[next]);
     }
 
     // Scroll every scrolling ancestor so `w` is in view (inner first; each
     // ancestor sees the frame shifted by the scrolls already applied).
-    void reveal(Widget* w) {
-        Rect r = w->bounds;
-        for (Widget* p = w->parent; p; p = p->parent) r.y -= p->scroll_into_view(r);
-    }
+    void reveal(Widget* w) { reveal_rect(*w, w->bounds); }
 
     void collect_focusables(Widget* w, std::vector<Widget*>& out) {
         if (!w || !w->visible) return;
@@ -11276,6 +11430,11 @@ private:
     // widget they kept alive, to hand back if it reopened).
     std::vector<std::pair<const Widget*, std::shared_ptr<void>>> closing_holds_;
     bool inside_press_ = false; // mouse button held from a press inside the tree
+    bool focus_visible_ = false; // see focus_visible()
+    // Keyboard menu-bar session (open_menu_bar): the bar, and the widget
+    // focused before it, to return to when its menus close.
+    Widget* menu_bar_ = nullptr;
+    Widget* menu_return_ = nullptr;
     Widget* mouse_capture_ = nullptr;
 
     // Liveness token handed to attached widgets (see Widget::ctx_alive_).
@@ -11292,6 +11451,35 @@ private:
         for (const auto& d : dialogs_)
             if (d.widget == w) return true;
         return false;
+    }
+    // True when `w` is in a layer being shown: the root tree, an open popup
+    // or an open dialog (not a retired popup awaiting destruction).
+    // Depth-first: the first visible widget that opens as a menu bar.
+    static Widget* find_menu_bar(Widget& w) {
+        if (!w.visible) return nullptr;
+        if (w.activate_menu_bar()) return &w;
+        for (auto& c : w.children)
+            if (Widget* hit = find_menu_bar(*c)) return hit;
+        return nullptr;
+    }
+    // A keyboard menu-bar session ends when its menus have all closed:
+    // focus left on the bar's title goes back where it was before F10.
+    void end_menu_session_if_closed() {
+        if (!menu_bar_ || !popups_.empty()) return;
+        Widget* bar = menu_bar_;
+        Widget* back = menu_return_;
+        menu_bar_ = menu_return_ = nullptr;
+        if (focused_ && inside(focused_, bar)) set_focus(back && on_screen_tree(back) ? back : nullptr);
+    }
+    bool focus_in_popup() const {
+        for (const auto& p : popups_)
+            if (inside(focused_, p.widget)) return true;
+        return false;
+    }
+    bool on_screen_tree(const Widget* w) const {
+        if (!w) return false;
+        while (w->parent) w = w->parent;
+        return w == root_.get() || on_screen(w);
     }
     std::vector<FocusNote> focus_notes_;
     int busy_ = 0;
@@ -11315,7 +11503,7 @@ private:
     // global accelerators (see add_shortcut)
     std::vector<Shortcut> shortcuts_;
 
-    // floating shell layer above popups + toast expiry tracking
+    // floating shell layer (below popups) + toast expiry tracking
     std::vector<DialogEntry> dialogs_;
     std::vector<ToastEntry> toasts_;
     Theme seen_theme_; // theme as of the last tick (theme_changed detection)
@@ -11342,6 +11530,10 @@ private:
 // Free accessor used by Widget::ui_scale() (Context is complete here).
 inline float theme_scale_of(const Context* ctx) {
     return ctx ? ctx->theme().scale : 1.f;
+}
+
+inline bool context_focus_visible(const Context* ctx) {
+    return ctx && ctx->focus_visible();
 }
 
 // Called from ~Widget (Context is complete here).
@@ -11472,16 +11664,20 @@ inline void Context::handle_event(const Event& e) {
         if (Widget* hit = hit_test(e.pos)) dispatch(*hit, e);
         return;
     case T::TextInput:
+        // An open popup gets first refusal, like KeyPress: typing a menu
+        // letter must not also type into the field behind the menu.
+        if (!popups_.empty() && !(focused_ && focus_in_popup()))
+            if (popups_.back().widget->on_event(e)) return;
         if (focused_) dispatch(*focused_, e); // text goes to the focused field
         return;
     case T::KeyPress: {
         if (e.key == Key::Escape) {
-            if (!dialogs_.empty()) {
-                close_dialog(*dialogs_.back().widget); // dialogs unwind first
-                return;
-            }
             if (has_popups()) {
                 close_topmost_popup(); // submenus unwind one level per Esc
+                return;
+            }
+            if (!dialogs_.empty()) {
+                close_dialog(*dialogs_.back().widget); // then dialogs
                 return;
             }
             set_focus(nullptr);
@@ -11499,9 +11695,25 @@ inline void Context::handle_event(const Event& e) {
                 }
             }
         }
+        // An open popup gets the keys first unless focus is already inside
+        // one: a Menu opened by click, right-click or a MenuBar navigates
+        // with the arrow keys without taking focus. Unconsumed keys fall
+        // through to the usual target.
+        if (!popups_.empty() && !(focused_ && focus_in_popup())) {
+            if (popups_.back().widget->on_event(e)) return;
+        }
+        // F10 opens the menu bar (or, with a popup open, closes the stack).
+        if (e.key == Key::F10 && e.mods == 0) {
+            if (has_popups()) {
+                close_popups();
+                return;
+            }
+            if (open_menu_bar()) return;
+        }
         // Focused widget first; with nothing focused, the widget under the
         // pointer (key events carry no position of their own).
         Widget* target = focused_ ? focused_ : hover_;
+        if (focused_ && is_navigation_key(e.key)) focus_visible_ = true;
         if (target) {
             key_down_[key_index(e.key)] = true;
             dispatch(*target, e);
@@ -11548,10 +11760,28 @@ inline void Context::handle_press(const Event& in) {
         press_target_[b] = nullptr;
         swallow_release_[b] = false;
     }
+    focus_visible_ = false; // pointer interaction: no focus ring
 
     if (tooltip_open_) {
         close_tooltip();
         hover_since_ = -1;
+    }
+
+    // A press outside every popup closes the whole stack (and does nothing
+    // else); a press inside one dispatches into it untouched - menu items
+    // manage their own sub-stack. Popups sit above dialogs, so this comes
+    // before the modal trap: a Dropdown list hanging past a modal dialog's
+    // edge stays clickable, and a press on the dimmed backdrop closes it.
+    const bool in_popup = topmost_popup_containing(e.pos) >= 0;
+    if (has_popups() && !in_popup) {
+        close_popups();
+        return;
+    }
+
+    // A modal dialog traps presses outside it (and its popups) - including
+    // right-clicks, so the app behind it opens no context menu.
+    if (Widget* modal = topmost_modal()) {
+        if (!in_popup && !inside_hit_any(*modal, e.pos)) return;
     }
 
     // Right-click opens the nearest ancestor's context menu, if any; the
@@ -11569,25 +11799,17 @@ inline void Context::handle_press(const Event& in) {
         }
     }
 
-    // A modal dialog traps presses outside it.
-    if (Widget* modal = topmost_modal()) {
-        if (!inside_hit_any(*modal, e.pos)) return;
-    }
     Widget* hit = hit_test(e.pos);
     if (!hit) {
         if (b == MouseLeft) set_focus(nullptr);
         return;
     }
-    // A press outside every popup closes the whole stack; a press inside one
-    // dispatches into it untouched - menu items manage their own sub-stack.
-    if (has_popups() && topmost_popup_containing(e.pos) < 0) {
-        close_popups();
-        return;
-    }
     inside_press_ = true;
     if (tracked) press_target_[b] = hit;
     dispatch(*hit, e);
-    if (b == MouseLeft)
+    // Focus what was pressed - unless the press closed the popup it was in
+    // (a Dropdown row): focus then stays where the close put it.
+    if (b == MouseLeft && on_screen_tree(hit))
         if (Widget* f = nearest_focusable(hit)) set_focus(f);
 }
 
@@ -11882,12 +12104,20 @@ public:
     explicit Expander(std::string title = {}, std::string widget_id = {})
         : Container(std::move(widget_id)), title_(std::move(title)) {}
 
-    Expander& set_open(bool o) { open_ = o; return *this; }
+    Expander& set_open(bool o, bool fire_callback = false) {
+        const bool changed = o != open_;
+        open_ = o;
+        if (fire_callback && changed && on_toggle_) on_toggle_(open_);
+        return *this;
+    }
     bool open() const { return open_; }
     Expander& set_title(std::string t) { title_ = std::move(t); label_valid_ = false; return *this; }
     Expander& on_toggle(std::function<void(bool)> f) { on_toggle_ = std::move(f); return *this; }
 
     bool focusable() const override { return true; }
+    // Focus is for the header; clicks in the body don't take it.
+    bool focus_on_child_click() const override { return false; }
+    Rect focus_rect() const override { return header_rect_; }
 
     Size measure(const Constraints& c) override {
         refresh_title();
@@ -11951,7 +12181,8 @@ public:
             set_open_state(!open_);
             return true;
         }
-        if (e.type == Event::Type::KeyPress && focused && e.key == Key::Space) {
+        if (e.type == Event::Type::KeyPress && focused &&
+            (e.key == Key::Space || e.key == Key::Enter)) {
             set_open_state(!open_);
             return true;
         }
@@ -12029,9 +12260,22 @@ public:
     explicit Splitter(bool vertical = false, std::string widget_id = {})
         : Widget(std::move(widget_id)), vertical_(vertical) {}
 
-    Splitter& set_fraction(float f) { fraction_ = clamp01(f); return *this; }
+    Splitter& set_fraction(float f, bool fire_callback = false) {
+        f = clamp01(f);
+        const bool changed = f != fraction_;
+        fraction_ = f;
+        if (fire_callback && changed && on_change_) on_change_(fraction_);
+        return *this;
+    }
     float fraction() const { return fraction_; }
     Splitter& on_change(std::function<void(float)> f) { on_change_ = std::move(f); return *this; }
+
+    // Keyboard (when focused - Tab, or a click on the divider): the arrow
+    // keys along the split move the divider 10 px (Shift: 50 px), Home/End
+    // to the ends. Clicks inside the panes don't focus the Splitter.
+    bool focusable() const override { return divider_.w > 0 && divider_.h > 0; }
+    bool focus_on_child_click() const override { return false; }
+    Rect focus_rect() const override { return divider_; }
 
     Size measure(const Constraints& c) override {
         Size a{0, 0}, b{0, 0};
@@ -12120,6 +12364,22 @@ public:
                 return true;
             }
             return false;
+        case Event::Type::KeyPress: {
+            if (!focused || !enabled) return false;
+            const float px = (e.mods & ModShift) ? 50.f : 10.f;
+            const Key less = vertical_ ? Key::Up : Key::Left;
+            const Key more = vertical_ ? Key::Down : Key::Right;
+            float pool = std::fmax((vertical_ ? bounds.h : bounds.w) - kGrab, 1.f);
+            // From the divider's laid-out position (fraction_ may lie past
+            // the 24 px pane minimum that arrange clamps to).
+            float at = ((vertical_ ? divider_.y - bounds.y : divider_.x - bounds.x)) / pool;
+            if (e.key == less) set_fraction_from_key(at - px / pool);
+            else if (e.key == more) set_fraction_from_key(at + px / pool);
+            else if (e.key == Key::Home) set_fraction_from_key(0.f);
+            else if (e.key == Key::End) set_fraction_from_key(1.f);
+            else return false;
+            return true;
+        }
         default:
             return false;
         }
@@ -12138,6 +12398,14 @@ protected:
 
 private:
     static constexpr float kGrab = 6.f; // divider hit area, logical px
+
+    void set_fraction_from_key(float f) {
+        f = clamp01(f);
+        if (f != fraction_) {
+            fraction_ = f;
+            if (on_change_) on_change_(f);
+        }
+    }
 
     void update_fraction(Vec2 p) {
         float rel = vertical_ ? (p.y - bounds.y) : (p.x - bounds.x);
@@ -12325,8 +12593,9 @@ public:
 
     Radio& on_change(std::function<void(bool)> f) { on_change_ = std::move(f); return *this; }
     Radio& set_checked(bool c, bool fire_callback = false) {
+        const bool changed = c != checked_;
         checked_ = c;
-        if (fire_callback && on_change_) on_change_(checked_);
+        if (fire_callback && changed && on_change_) on_change_(checked_);
         return *this;
     }
     bool checked() const { return checked_; }
@@ -12407,8 +12676,9 @@ public:
 
     Checkbox& on_change(std::function<void(bool)> f) { on_change_ = std::move(f); return *this; }
     Checkbox& set_checked(bool c, bool fire_callback = false) {
+        const bool changed = c != checked_;
         checked_ = c;
-        if (fire_callback && on_change_) on_change_(checked_);
+        if (fire_callback && changed && on_change_) on_change_(checked_);
         return *this;
     }
     bool checked() const { return checked_; }
@@ -12495,10 +12765,11 @@ public:
 
     Switch& on_change(std::function<void(bool)> f) { on_change_ = std::move(f); return *this; }
     Switch& set_checked(bool c, bool fire_callback = false) {
+        const bool changed = c != checked_;
         checked_ = c;
         knob_.target = c ? 1.f : 0.f;
         if (!ticked_) knob_.value = knob_.target; // initial state: no slide-in
-        if (fire_callback && on_change_) on_change_(checked_);
+        if (fire_callback && changed && on_change_) on_change_(checked_);
         return *this;
     }
     bool checked() const { return checked_; }
@@ -12521,7 +12792,9 @@ public:
             set_checked(!checked_, true);
             return true;
         }
-        if (e.type == Event::Type::KeyPress && focused && e.key == Key::Space) {
+        // Space toggles, like a checkbox; Enter too, like a button.
+        if (e.type == Event::Type::KeyPress && focused &&
+            (e.key == Key::Space || e.key == Key::Enter)) {
             set_checked(!checked_, true);
             return true;
         }
@@ -12558,7 +12831,7 @@ public:
         set_value(value_, false);
         return *this;
     }
-    Slider& set_value(float v, bool fire_callback = true) {
+    Slider& set_value(float v, bool fire_callback = false) {
         v = std::clamp(v, min_, max_);
         if (step_ > 0) v = min_ + std::round((v - min_) / step_) * step_;
         v = std::clamp(v, min_, max_);
@@ -12640,11 +12913,13 @@ public:
             if (!focused) return false;
             switch (e.key) {
             case Key::Left:
-            case Key::Down: set_value(value_ - key_step()); return true;
+            case Key::Down: set_value(value_ - key_step(), true); return true;
             case Key::Right:
-            case Key::Up:   set_value(value_ + key_step()); return true;
-            case Key::Home: set_value(min_); return true;
-            case Key::End:  set_value(max_); return true;
+            case Key::Up:   set_value(value_ + key_step(), true); return true;
+            case Key::PageDown: set_value(value_ - page_step(), true); return true;
+            case Key::PageUp:   set_value(value_ + page_step(), true); return true;
+            case Key::Home: set_value(min_, true); return true;
+            case Key::End:  set_value(max_, true); return true;
             default: return false;
             }
         default:
@@ -12666,6 +12941,8 @@ public:
 private:
     bool shows_value() const { return !label_.empty() || fmt_set_; }
     float key_step() const { return step_ > 0 ? step_ : (max_ - min_) / 20.f; }
+    // PageUp/PageDown: a tenth of the range, at least one key step.
+    float page_step() const { return std::fmax(key_step(), (max_ - min_) / 10.f); }
 
     float fraction() const {
         if (max_ <= min_) return 0.f;
@@ -12676,7 +12953,7 @@ private:
         float x0 = bounds.x + 8, x1 = bounds.right() - 8;
         float frac = x1 > x0 ? clamp01((x - x0) / (x1 - x0)) : 0.f;
         float v = log_ ? min_ * std::pow(max_ / min_, frac) : min_ + frac * (max_ - min_);
-        set_value(v);
+        set_value(v, true);
     }
 
     void refresh_value_text() const {
@@ -12716,7 +12993,7 @@ public:
         widths_.clear();
         return *this;
     }
-    Segmented& set_selected(long index, bool fire_callback = true) {
+    Segmented& set_selected(long index, bool fire_callback = false) {
         if (index == selected_) return *this;
         selected_ = index;
         if (fire_callback && on_select_ && selected_ >= 0) on_select_(size_t(selected_));
@@ -12724,6 +13001,10 @@ public:
     }
     long selected() const { return selected_; }
     Segmented& on_select(std::function<void(size_t)> f) { on_select_ = std::move(f); return *this; }
+
+    // Keyboard (when focused): Left/Right select the previous/next segment
+    // (wrapping), Home/End the first/last, firing on_select.
+    bool focusable() const override { return true; }
 
     // Fill: span the parent (a Column's width, a Row's leftover space)
     // instead of hugging the labels; segments then share the width as
@@ -12763,7 +13044,7 @@ public:
         float total = 0;
         for (size_t i = 0; i < n; ++i) total += (widths_[i] = natural(items_[i]));
         if (n == 0) return;
-        if (total <= area.w) {
+        if (total <= area.w + 0.01f) { // slack: see text::kFitSlack
             if (fill_) even_out(area.w);
             return;
         }
@@ -12825,10 +13106,21 @@ public:
         case Event::Type::MousePress:
             if (e.button == MouseLeft && enabled && bounds.contains(e.pos)) {
                 long idx = index_at(e.pos.x);
-                if (idx >= 0) set_selected(idx);
+                if (idx >= 0) set_selected(idx, true);
                 return true;
             }
             return false;
+        case Event::Type::KeyPress: {
+            if (!focused || !enabled || items_.empty()) return false;
+            const long n = long(items_.size()), cur = selected_;
+            switch (e.key) {
+            case Key::Right: set_selected(cur < 0 ? 0 : (cur + 1) % n, true); return true;
+            case Key::Left:  set_selected(cur < 0 ? n - 1 : (cur + n - 1) % n, true); return true;
+            case Key::Home:  set_selected(0, true); return true;
+            case Key::End:   set_selected(n - 1, true); return true;
+            default:         return false;
+            }
+        }
         default:
             return false;
         }
@@ -12982,10 +13274,12 @@ public:
         hover_cursor_ = Cursor::IBeam; // text fields ask for the I-beam
     }
 
-    TextField& set_text(std::string t) {
+    TextField& set_text(std::string t, bool fire_callback = false) {
+        const bool changed = t != text_;
         text_ = std::move(t);
         caret_ = text_.size();
         clear_sel();
+        if (fire_callback && changed && on_change_) on_change_(text_);
         return *this;
     }
     const std::string& text() const { return text_; }
@@ -13001,6 +13295,7 @@ public:
     }
 
     bool focusable() const override { return true; }
+    bool draws_own_focus() const override { return true; } // accent border
 
     Size measure(const Constraints& c) override {
         refresh_metrics();
@@ -13347,10 +13642,12 @@ class TextArea : public Widget {
 public:
     explicit TextArea(std::string widget_id = {}) : Widget(std::move(widget_id)) {}
 
-    TextArea& set_text(std::string t) {
+    TextArea& set_text(std::string t, bool fire_callback = false) {
+        const bool changed = t != text_;
         text_ = std::move(t);
         caret_ = text_.size();
         scroll_y_ = 0;
+        if (fire_callback && changed && on_change_) on_change_(text_);
         return *this;
     }
     const std::string& text() const { return text_; }
@@ -13362,6 +13659,7 @@ public:
     }
 
     bool focusable() const override { return true; }
+    bool draws_own_focus() const override { return true; } // accent border
 
     Size measure(const Constraints& c) override {
         refresh_metrics();
@@ -13937,6 +14235,25 @@ public:
             if (!bounds.contains(e.pos)) return false;
             scroll_y_ = std::clamp(scroll_y_ - e.scroll.y * 40.f, 0.f, max_scroll_);
             return true;
+        case T::KeyPress: {
+            // Keys a widget inside left unconsumed (or, with nothing
+            // focused, keys over the area): Up/Down a line, PageUp/PageDown
+            // a viewport, Home/End the ends. Chords and other keys bubble on.
+            if (max_scroll_ <= 0 || e.mods & (ModCtrl | ModSuper | ModAlt)) return false;
+            const float line = 40.f, page = std::fmax(bounds.h - line, line);
+            float to;
+            switch (e.key) {
+            case Key::Up:       to = scroll_y_ - line; break;
+            case Key::Down:     to = scroll_y_ + line; break;
+            case Key::PageUp:   to = scroll_y_ - page; break;
+            case Key::PageDown: to = scroll_y_ + page; break;
+            case Key::Home:     to = 0; break;
+            case Key::End:      to = max_scroll_; break;
+            default:            return false;
+            }
+            scroll_y_ = std::clamp(to, 0.f, max_scroll_);
+            return true;
+        }
         default:
             return false;
         }
@@ -13959,6 +14276,10 @@ private:
 
 // ---------------------------------------------------------------------------
 // ListView - vertical list of string rows with selection.
+//
+// Keyboard (when focused): Up/Down move the selection, Home/End jump to the
+// ends, PageUp/PageDown move by a viewport of rows; each move fires
+// on_select and scrolls the row into view. Enter or Space fires on_activate.
 // ---------------------------------------------------------------------------
 class ListView : public Widget {
 public:
@@ -13969,14 +14290,23 @@ public:
         valid_ = false;
         return *this;
     }
-    ListView& set_selected(long index) {
+    ListView& set_selected(long index, bool fire_callback = false) {
+        const bool changed = index != selected_;
         selected_ = index;
+        if (fire_callback && changed && index >= 0 && size_t(index) < items_.size() && on_select_)
+            on_select_(size_t(index));
         return *this;
     }
     long selected() const { return selected_; }
     ListView& on_select(std::function<void(size_t)> f) { on_select_ = std::move(f); return *this; }
-    // Double-click on an item (after its on_select for the first click).
+    // Double-click on an item (after its on_select for the first click), or
+    // Enter / Space on the selection.
     ListView& on_activate(std::function<void(size_t)> f) { on_activate_ = std::move(f); return *this; }
+    // A single click activates too (after on_select) - pick lists such as
+    // Dropdown's, where arrow keys browse and a click or Enter commits.
+    ListView& set_single_click_activate(bool on) { single_click_activate_ = on; return *this; }
+
+    bool focusable() const override { return true; }
 
     // Absolute rect of item `index` in the current layout (empty if out of
     // range) - e.g. ScrollArea::scroll_to(list.row_rect(i)).
@@ -13999,6 +14329,7 @@ public:
         o.overflow = TextOverflow::Ellipsis; // long items stay inside the list
         // Only the rows inside the visible rect (fixed height: a division).
         float rh = row_height(), n = float(items_.size());
+        page_rows_ = std::max(1L, long(bounds.intersect(env.visible_rect).h / rh));
         size_t first = size_t(std::clamp(std::floor((env.visible_rect.y - bounds.y) / rh), 0.f, n));
         size_t last = size_t(std::clamp(std::ceil((env.visible_rect.bottom() - bounds.y) / rh), 0.f, n));
         for (size_t i = first; i < last; ++i) {
@@ -14027,11 +14358,20 @@ public:
             if (idx >= 0) {
                 selected_ = idx;
                 if (on_select_) on_select_(size_t(idx));
-                if (e.clicks == 2 && on_activate_) on_activate_(size_t(idx));
+                if ((e.clicks == 2 || single_click_activate_) && on_activate_)
+                    on_activate_(size_t(idx));
             }
             return true;
         }
+        if (e.type == Event::Type::KeyPress && focused && enabled && !items_.empty())
+            return on_key(e);
         return false;
+    }
+
+    // The ring sits just inside the part of the list on screen, so a list
+    // taller than its ScrollArea still shows all four sides.
+    void paint_focus_ring(const PaintEnv& env) const override {
+        paint_inner_focus_ring(env, bounds);
     }
 
     const char* widget_type() const override { return "ListView"; }
@@ -14050,6 +14390,29 @@ public:
     void theme_changed() override { valid_ = false; } // scale/font may have changed
 
 private:
+    bool on_key(const Event& e) {
+        long to = list_key_target(e.key, selected_, long(items_.size()), page_rows_);
+        if (to >= 0) return move_to(to);
+        switch (e.key) {
+        case Key::Enter:
+        case Key::Space:
+            if (selected_ >= 0 && size_t(selected_) < items_.size() && on_activate_)
+                on_activate_(size_t(selected_));
+            return true;
+        default:
+            return false;
+        }
+    }
+    bool move_to(long idx) {
+        idx = std::clamp(idx, 0L, long(items_.size()) - 1);
+        if (idx != selected_) {
+            selected_ = idx;
+            if (on_select_) on_select_(size_t(idx));
+        }
+        if (ctx) ctx->reveal_rect(*this, row_rect(size_t(idx)));
+        return true; // consumed even at the ends
+    }
+
     // Row height in logical px.
     float row_height() const { return line_height_ + 10.f; }
     long row_at(float y) const {
@@ -14075,6 +14438,8 @@ private:
     std::vector<std::string> items_;
     long selected_ = -1;
     size_t hovered_ = size_t(-1);
+    bool single_click_activate_ = false;
+    mutable long page_rows_ = 10; // rows on screen, from the last paint
     mutable float line_height_ = 0, natural_w_ = 100, valid_scale_ = 0;
     mutable bool valid_ = false;
     std::function<void(size_t)> on_select_, on_activate_;
@@ -14082,6 +14447,9 @@ private:
 
 // ---------------------------------------------------------------------------
 // Tabs - header row with active underline.
+//
+// Keyboard (when focused): Left/Right select the previous/next tab
+// (wrapping), Home/End the first/last, firing on_change.
 // ---------------------------------------------------------------------------
 class Tabs : public Widget {
 public:
@@ -14092,9 +14460,16 @@ public:
         valid_ = false;
         return *this;
     }
-    Tabs& set_selected(size_t index) { selected_ = index; return *this; }
+    Tabs& set_selected(size_t index, bool fire_callback = false) {
+        const bool changed = index != selected_;
+        selected_ = index;
+        if (fire_callback && changed && index < labels_.size() && on_change_) on_change_(index);
+        return *this;
+    }
     size_t selected() const { return selected_; }
     Tabs& on_change(std::function<void(size_t)> f) { on_change_ = std::move(f); return *this; }
+
+    bool focusable() const override { return true; }
 
     Size measure(const Constraints& c) override {
         refresh_metrics();
@@ -14141,6 +14516,22 @@ public:
             if (idx != size_t(-1) && idx != selected_) {
                 selected_ = idx;
                 if (on_change_) on_change_(idx);
+            }
+            return true;
+        }
+        if (e.type == Event::Type::KeyPress && focused && enabled && !labels_.empty()) {
+            const size_t n = labels_.size();
+            size_t to;
+            switch (e.key) {
+            case Key::Right: to = (selected_ + 1) % n; break;
+            case Key::Left:  to = (selected_ + n - 1) % n; break;
+            case Key::Home:  to = 0; break;
+            case Key::End:   to = n - 1; break;
+            default:         return false;
+            }
+            if (to != selected_) {
+                selected_ = to;
+                if (on_change_) on_change_(to);
             }
             return true;
         }
@@ -14193,6 +14584,11 @@ private:
 
 // ---------------------------------------------------------------------------
 // Dropdown - button that opens a ListView popup.
+//
+// Keyboard (when focused): Space, Enter or Alt+Down open the list with
+// focus in it (Up/Down browse, Enter or a click commits, Escape closes and
+// focus returns to the Dropdown). While closed, Up/Down step the selection
+// and Home/End jump to the ends, firing on_select.
 // ---------------------------------------------------------------------------
 class Dropdown : public Widget {
 public:
@@ -14204,13 +14600,23 @@ public:
         return *this;
     }
     Dropdown& set_placeholder(std::string p) { placeholder_ = std::move(p); return *this; }
-    Dropdown& set_selected(long index) {
+    Dropdown& set_selected(long index, bool fire_callback = false) {
+        const bool changed = index != selected_;
         selected_ = index;
         label_valid_ = false;
+        if (fire_callback && changed && index >= 0 && size_t(index) < items_.size() && on_select_)
+            on_select_(size_t(index));
         return *this;
     }
     long selected() const { return selected_; }
     Dropdown& on_select(std::function<void(size_t)> f) { on_select_ = std::move(f); return *this; }
+    // The open popup's list, or null while closed.
+    ListView* popup_list() const {
+        ListView* l = *open_list_;
+        return l && ctx && l->parent && ctx->popup_open(l->parent) ? l : nullptr;
+    }
+
+    bool focusable() const override { return true; }
 
     Size measure(const Constraints& c) override {
         refresh_label();
@@ -14243,9 +14649,12 @@ public:
 
     bool on_event(const Event& e) override {
         if (e.type == Event::Type::MousePress && e.button == MouseLeft && enabled && bounds.contains(e.pos)) {
+            // Focus first, so closing the list hands focus back here.
+            ctx->set_focus(this);
             open_popup();
             return true;
         }
+        if (e.type == Event::Type::KeyPress && focused && enabled) return on_key(e);
         return false;
     }
 
@@ -14266,8 +14675,52 @@ private:
         label_valid_ = true;
     }
 
-    void open_popup() {
-        auto panel = std::make_unique<Panel>();
+    bool on_key(const Event& e) {
+        // Opened with the mouse, focus stayed here: the list takes over.
+        if (ListView* l = popup_list()) {
+            ctx->set_focus(l);
+            return l->on_event(e);
+        }
+        const long last = long(items_.size()) - 1;
+        switch (e.key) {
+        case Key::Space:
+        case Key::Enter:
+            open_popup(true);
+            return true;
+        case Key::Down:
+            if (e.mods & ModAlt) {
+                open_popup(true);
+                return true;
+            }
+            return step_to(selected_ < 0 ? 0 : selected_ + 1);
+        case Key::Up:   return step_to(selected_ < 0 ? 0 : selected_ - 1);
+        case Key::Home: return step_to(0);
+        case Key::End:  return step_to(last);
+        default:        return false;
+        }
+    }
+    bool step_to(long idx) {
+        if (items_.empty()) return true;
+        idx = std::clamp(idx, 0L, long(items_.size()) - 1);
+        if (idx != selected_) {
+            set_selected(idx);
+            if (on_select_) on_select_(size_t(idx));
+        }
+        return true;
+    }
+
+    // The popup panel clears the shared cell when it is destroyed, so the
+    // Dropdown never reaches a list that is gone.
+    struct PopupPanel : Panel {
+        std::shared_ptr<ListView*> cell;
+        ~PopupPanel() override {
+            if (cell) *cell = nullptr;
+        }
+    };
+
+    void open_popup(bool keyboard = false) {
+        auto panel = std::make_unique<PopupPanel>();
+        panel->cell = open_list_;
         panel->set_padding(4);
         panel->set_radius(ctx->theme().radius);
         panel->background_ = ctx->theme().surface;
@@ -14275,11 +14728,14 @@ private:
         panel->draw_border_ = true;
         auto& list = panel->add<ListView>();
         list.set_items(items_).set_selected(selected_);
-        list.on_select([this, id = std::string{}](size_t idx) {
+        // Arrow keys only move the highlight; a click or Enter commits.
+        list.set_single_click_activate(true);
+        list.on_activate([this](size_t idx) {
             set_selected(long(idx));
             if (on_select_) on_select_(idx);
             ctx->close_popups();
         });
+        *open_list_ = &list;
         // Longest item decides popup width.
         float inv = 1.f / ui_scale();
         float w = 0;
@@ -14287,6 +14743,7 @@ private:
             w = std::fmax(w, ctx->font().measure_width(it, ctx->theme().s(ctx->theme().base_font_px)) * inv + 40.f);
         ctx->push_popup(std::move(panel), {bounds.x, bounds.bottom() + 2});
         (void)w; // width derives from ListView natural size (see Context::push_popup)
+        if (keyboard) ctx->set_focus(&list);
     }
 
     std::vector<std::string> items_;
@@ -14296,6 +14753,7 @@ private:
     mutable text::TextLayout label_;
     mutable float label_w_ = 0, cached_line_height_ = 0;
     std::function<void(size_t)> on_select_;
+    std::shared_ptr<ListView*> open_list_ = std::make_shared<ListView*>(nullptr);
 };
 
 } // namespace slikui
@@ -14528,7 +14986,7 @@ class Vec2Pad : public Widget {
 public:
     explicit Vec2Pad(std::string widget_id = {}) : Widget(std::move(widget_id)) {}
 
-    Vec2Pad& set_value(Vec2 v, bool fire_callback = true) {
+    Vec2Pad& set_value(Vec2 v, bool fire_callback = false) {
         v = {std::clamp(v.x, min_.x, max_.x), std::clamp(v.y, min_.y, max_.y)};
         if (v == value_) return *this;
         value_ = v;
@@ -14543,6 +15001,10 @@ public:
         return *this;
     }
     Vec2Pad& on_change(std::function<void(Vec2)> f) { on_change_ = std::move(f); return *this; }
+
+    // Keyboard (when focused): the arrow keys nudge the point by 1% of the
+    // range (Shift: 10%); Up raises y.
+    bool focusable() const override { return true; }
 
     Size measure(const Constraints& c) override { return c.clamp({120.f, 120.f}); }
 
@@ -14563,13 +15025,13 @@ public:
             if (e.button == MouseLeft && enabled && bounds.contains(e.pos)) {
                 ctx->capture_mouse(this);
                 dragging_ = true;
-                set_value(to_value(e.pos));
+                set_value(to_value(e.pos), true);
                 return true;
             }
             return false;
         case Event::Type::MouseMove:
             if (dragging_) {
-                set_value(to_value(e.pos));
+                set_value(to_value(e.pos), true);
                 return true;
             }
             return false;
@@ -14580,6 +15042,18 @@ public:
                 return true;
             }
             return false;
+        case Event::Type::KeyPress: {
+            if (!focused || !enabled) return false;
+            const float k = (e.mods & ModShift) ? .1f : .01f;
+            const float dx = (max_.x - min_.x) * k, dy = (max_.y - min_.y) * k;
+            switch (e.key) {
+            case Key::Left:  set_value({value_.x - dx, value_.y}, true); return true;
+            case Key::Right: set_value({value_.x + dx, value_.y}, true); return true;
+            case Key::Down:  set_value({value_.x, value_.y - dy}, true); return true;
+            case Key::Up:    set_value({value_.x, value_.y + dy}, true); return true;
+            default:         return false;
+            }
+        }
         default:
             return false;
         }
@@ -14642,26 +15116,43 @@ public:
         visible_valid_ = false;
         return *this;
     }
-    TreeView& set_expanded(size_t index, bool open) {
+    TreeView& set_expanded(size_t index, bool open, bool fire_callback = false) {
         if (index < expanded_.size() && expanded_[index] != open) {
             expanded_[index] = open;
             visible_valid_ = false;
+            if (fire_callback && on_toggle_) on_toggle_(index, open);
         }
         return *this;
     }
     bool expanded(size_t index) const {
         return index < expanded_.size() && expanded_[index];
     }
-    TreeView& set_selected(long index) { selected_ = index; return *this; }
+    TreeView& set_selected(long index, bool fire_callback = false) {
+        const bool changed = index != selected_;
+        selected_ = index;
+        if (fire_callback && changed && index >= 0 && size_t(index) < rows_.size() && on_select_)
+            on_select_(size_t(index));
+        return *this;
+    }
     long selected() const { return selected_; }
     size_t visible_count() const {
         refresh_visible();
         return visible_.size();
     }
     TreeView& on_select(std::function<void(size_t)> f) { on_select_ = std::move(f); return *this; }
-    // An arrow click opened (true) or closed (false) row `index`. Not called
-    // for set_expanded / set_rows.
+    // An arrow click or Left/Right key opened (true) or closed (false) row
+    // `index`. Not called for set_expanded / set_rows.
     TreeView& on_toggle(std::function<void(size_t, bool)> f) { on_toggle_ = std::move(f); return *this; }
+    // Double-click on a row (after its on_select), or Enter / Space on the
+    // selection.
+    TreeView& on_activate(std::function<void(size_t)> f) { on_activate_ = std::move(f); return *this; }
+
+    // Keyboard (when focused): Up/Down move through the visible rows,
+    // Home/End and PageUp/PageDown jump; Right opens a closed row or steps
+    // into an open one's first child, Left closes an open row or steps to
+    // the parent; Enter/Space fire on_activate. Moves fire on_select and
+    // scroll the row into view.
+    bool focusable() const override { return true; }
 
     // Fixed natural width (logical px), so no label is measured; 0 (the
     // default) = widest visible row, measured as rows first become visible.
@@ -14693,6 +15184,7 @@ public:
                                          float(visible_.size())));
         size_t last = size_t(std::clamp(std::ceil((vis.bottom() - bounds.y) / rh), 0.f,
                                         float(visible_.size())));
+        page_rows_ = std::max(1L, long(bounds.intersect(vis).h / rh));
         for (size_t vi = first; vi < last; ++vi) {
             size_t i = visible_[vi];
             const Row& r = rows_[i];
@@ -14748,9 +15240,16 @@ public:
             }
             selected_ = long(i);
             if (on_select_) on_select_(i);
+            if (e.clicks == 2 && on_activate_) on_activate_(i);
             return true;
         }
+        if (e.type == Event::Type::KeyPress && focused && enabled && !rows_.empty())
+            return on_key(e);
         return false;
+    }
+
+    void paint_focus_ring(const PaintEnv& env) const override {
+        paint_inner_focus_ring(env, bounds);
     }
 
     const char* widget_type() const override { return "TreeView"; }
@@ -14770,6 +15269,64 @@ public:
     void theme_changed() override { metrics_scale_ = 0; } // scale/font may have changed
 
 private:
+    // Position of the selection among the visible rows; a selection hidden
+    // under a collapsed ancestor counts as that ancestor. -1 = none.
+    long selected_visible() const {
+        refresh_visible();
+        if (selected_ < 0 || size_t(selected_) >= rows_.size()) return -1;
+        for (long i = selected_; i >= 0; --i)
+            if (vis_pos_[size_t(i)] >= 0) return vis_pos_[size_t(i)];
+        return -1;
+    }
+    void select_row(size_t i) {
+        if (long(i) != selected_) {
+            selected_ = long(i);
+            if (on_select_) on_select_(i);
+        }
+        if (ctx) ctx->reveal_rect(*this, row_rect(i));
+    }
+    void toggle_row(size_t i, bool open) {
+        expanded_[i] = open;
+        visible_valid_ = false;
+        if (on_toggle_) on_toggle_(i, open);
+    }
+    bool on_key(const Event& e) {
+        const long vi = selected_visible();
+        long to = list_key_target(e.key, vi, long(visible_.size()), page_rows_);
+        if (to >= 0) {
+            select_row(visible_[size_t(to)]);
+            return true;
+        }
+        if (vi < 0) return false;
+        const size_t i = visible_[size_t(vi)];
+        const Row& r = rows_[i];
+        switch (e.key) {
+        case Key::Right:
+            if (r.expandable && !expanded_[i]) toggle_row(i, true);
+            else if (r.expandable && size_t(vi) + 1 < visible_.size() &&
+                     rows_[visible_[size_t(vi) + 1]].depth > r.depth)
+                select_row(visible_[size_t(vi) + 1]); // first child
+            return true;
+        case Key::Left:
+            if (r.expandable && expanded_[i]) {
+                toggle_row(i, false);
+            } else {
+                for (long k = vi - 1; k >= 0; --k) // parent: nearest shallower row above
+                    if (rows_[visible_[size_t(k)]].depth < r.depth) {
+                        select_row(visible_[size_t(k)]);
+                        break;
+                    }
+            }
+            return true;
+        case Key::Enter:
+        case Key::Space:
+            if (on_activate_) on_activate_(i);
+            return true;
+        default:
+            return false;
+        }
+    }
+
     float row_height() const { return 24.f; }
     long row_at(float y) const {
         refresh_visible();
@@ -14847,7 +15404,8 @@ private:
     float fixed_w_ = 0;
     long selected_ = -1;
     long hovered_ = -1;
-    std::function<void(size_t)> on_select_;
+    mutable long page_rows_ = 10; // rows on screen, from the last paint
+    std::function<void(size_t)> on_select_, on_activate_;
     std::function<void(size_t, bool)> on_toggle_;
 };
 
@@ -14876,9 +15434,31 @@ public:
         metrics_valid_ = false;
         return *this;
     }
-    Table& set_selected(long index) { selected_ = index; return *this; }
+    Table& set_selected(long index, bool fire_callback = false) {
+        const bool changed = index != selected_;
+        selected_ = index;
+        if (fire_callback && changed && index >= 0 && size_t(index) < rows_.size() && on_select_)
+            on_select_(size_t(index));
+        return *this;
+    }
     long selected() const { return selected_; }
     Table& on_select(std::function<void(size_t)> f) { on_select_ = std::move(f); return *this; }
+    // Double-click on a row (after its on_select), or Enter / Space on the
+    // selection.
+    Table& on_activate(std::function<void(size_t)> f) { on_activate_ = std::move(f); return *this; }
+
+    // Absolute rect of row `index` in the current layout (empty if out of
+    // range) - e.g. ScrollArea::scroll_to(table.row_rect(i)).
+    Rect row_rect(size_t index) const {
+        if (index >= rows_.size()) return {};
+        return {bounds.x, bounds.y + header_height() + float(index) * row_height(),
+                bounds.w, row_height()};
+    }
+
+    // Keyboard (when focused): Up/Down, Home/End and PageUp/PageDown move
+    // the row selection (firing on_select and scrolling the row into view);
+    // Enter/Space fire on_activate.
+    bool focusable() const override { return true; }
 
     Size measure(const Constraints& c) override {
         refresh_metrics();
@@ -14901,6 +15481,7 @@ public:
         float top = bounds.y + header_height(), rh = row_height(), n = float(rows_.size());
         size_t first = size_t(std::clamp(std::floor((env.visible_rect.y - top) / rh), 0.f, n));
         size_t last = size_t(std::clamp(std::ceil((env.visible_rect.bottom() - top) / rh), 0.f, n));
+        page_rows_ = std::max(1L, long(bounds.intersect(env.visible_rect).h / rh) - 1);
         for (size_t r = first; r < last; ++r) {
             float y = top + float(r) * rh;
             if (long(r) == selected_) {
@@ -14927,10 +15508,34 @@ public:
             if (r >= 0) {
                 selected_ = r;
                 if (on_select_) on_select_(size_t(r));
+                if (e.clicks == 2 && on_activate_) on_activate_(size_t(r));
+                return true;
+            }
+        }
+        if (e.type == Event::Type::KeyPress && focused && enabled && !rows_.empty()) {
+            long to = list_key_target(e.key, selected_, long(rows_.size()), page_rows_);
+            if (to >= 0) {
+                if (to != selected_) {
+                    selected_ = to;
+                    if (on_select_) on_select_(size_t(to));
+                }
+                // Row 0 reveals the header with it (Home shows the top).
+                if (ctx) ctx->reveal_rect(*this, to == 0 ? Rect{bounds.x, bounds.y, bounds.w,
+                                                               header_height() + row_height()}
+                                                         : row_rect(size_t(to)));
+                return true;
+            }
+            if ((e.key == Key::Enter || e.key == Key::Space) && selected_ >= 0 &&
+                size_t(selected_) < rows_.size()) {
+                if (on_activate_) on_activate_(size_t(selected_));
                 return true;
             }
         }
         return false;
+    }
+
+    void paint_focus_ring(const PaintEnv& env) const override {
+        paint_inner_focus_ring(env, {bounds.x, bounds.y, std::fmin(grid_w_, bounds.w), bounds.h});
     }
 
     const char* widget_type() const override { return "Table"; }
@@ -15005,7 +15610,8 @@ private:
     mutable float grid_w_ = 0;
     mutable bool metrics_valid_ = false;
     long selected_ = -1, hovered_ = -1;
-    std::function<void(size_t)> on_select_;
+    mutable long page_rows_ = 10; // rows on screen, from the last paint
+    std::function<void(size_t)> on_select_, on_activate_;
 };
 
 // ---------------------------------------------------------------------------
@@ -15109,7 +15715,7 @@ public:
     explicit DragValue(float value = 0, std::string widget_id = {})
         : Widget(std::move(widget_id)), value_(value) {}
 
-    DragValue& set_value(float v, bool fire_callback = true) {
+    DragValue& set_value(float v, bool fire_callback = false) {
         if (has_range_) v = std::clamp(v, min_, max_);
         if (step_ > 0) v = min_ + std::round((v - min_) / step_) * step_;
         if (has_range_) v = std::clamp(v, min_, max_);
@@ -15146,6 +15752,7 @@ public:
     DragValue& on_change(std::function<void(float)> f) { on_change_ = std::move(f); return *this; }
 
     bool focusable() const override { return true; }
+    bool draws_own_focus() const override { return true; } // accent border
     bool stretch_cross() const override { return false; }
 
     Size measure(const Constraints& c) override {
@@ -15187,7 +15794,7 @@ public:
         case Event::Type::MouseMove:
             if (dragging_) {
                 if (!dragged_ && std::fabs(e.pos.x - press_x_) > 3) dragged_ = true;
-                if (dragged_) set_value(press_value_ + (e.pos.x - press_x_) * scrub_speed());
+                if (dragged_) set_value(press_value_ + (e.pos.x - press_x_) * scrub_speed(), true);
                 return true;
             }
             hover_.target = bounds.contains(e.pos) ? 1.f : 0.f;
@@ -15235,9 +15842,9 @@ public:
             if (!focused) return false;
             switch (e.key) {
             case Key::Up:
-            case Key::Right: set_value(value_ + step()); return true;
+            case Key::Right: set_value(value_ + step(), true); return true;
             case Key::Down:
-            case Key::Left:  set_value(value_ - step()); return true;
+            case Key::Left:  set_value(value_ - step(), true); return true;
             case Key::Enter: start_editing(); return true;
             default: return false;
             }
@@ -15286,7 +15893,7 @@ private:
         const char* s = buffer_.c_str();
         char* end = nullptr;
         double v = std::strtod(s, &end);
-        if (end != s) set_value(float(v));
+        if (end != s) set_value(float(v), true);
         label_valid_ = false;
     }
     void cancel_editing() {
@@ -15437,6 +16044,13 @@ public:
 
     const char* widget_type() const override { return "ColorPopup"; }
 
+    // The R field: where keyboard focus lands when the picker opens.
+    Widget* first_field() const {
+        return children.empty() || children[0]->children.empty()
+                   ? nullptr
+                   : children[0]->children[0].get();
+    }
+
     static constexpr float kW = 176;
     static constexpr float kH = 198;
     static constexpr float kPad = 8;
@@ -15467,15 +16081,21 @@ public:
     explicit ColorEdit(Color color = Color::white(), std::string widget_id = {})
         : Widget(std::move(widget_id)), color_(color) {}
 
-    ColorEdit& set_color(Color c, bool fire_callback = true) {
+    ColorEdit& set_color(Color c, bool fire_callback = false) {
+        const bool changed = !(c == color_);
         color_ = c;
-        if (fire_callback && on_change_) on_change_(color_);
+        if (fire_callback && changed && on_change_) on_change_(color_);
         return *this;
     }
     const Color& color() const { return color_; }
     ColorEdit& on_change(std::function<void(Color)> f) { on_change_ = std::move(f); return *this; }
 
     bool stretch_cross() const override { return false; }
+
+    // Keyboard (when focused): Space / Enter open the picker with focus on
+    // its R field (Tab walks R, G, B, A, hex); Escape closes it and focus
+    // comes back here.
+    bool focusable() const override { return true; }
 
     Size measure(const Constraints& c) override { return c.clamp({26.f, 26.f}); }
 
@@ -15489,13 +16109,19 @@ public:
         switch (e.type) {
         case Event::Type::MousePress:
             if (e.button == MouseLeft && enabled && bounds.contains(e.pos)) {
-                auto popup = std::make_unique<ColorPopup>(this, color_);
-                ctx->push_popup(std::move(popup), {bounds.x, bounds.bottom() + 2});
+                ctx->set_focus(this); // first, so closing the picker returns here
+                open_popup(false);
                 return true;
             }
             return false;
         case Event::Type::MouseMove:
             hover_.target = bounds.contains(e.pos) ? 1.f : 0.f;
+            return false;
+        case Event::Type::KeyPress:
+            if (focused && enabled && (e.key == Key::Space || e.key == Key::Enter)) {
+                open_popup(true);
+                return true;
+            }
             return false;
         default:
             return false;
@@ -15514,6 +16140,13 @@ public:
     }
 
 private:
+    void open_popup(bool keyboard) {
+        auto popup = std::make_unique<ColorPopup>(this, color_);
+        Widget* first = popup->first_field();
+        ctx->push_popup(std::move(popup), {bounds.x, bounds.bottom() + 2});
+        if (keyboard && first) ctx->set_focus(first);
+    }
+
     Color color_;
     std::function<void(Color)> on_change_;
     Anim hover_{0, 0, 20};
@@ -24643,6 +25276,7 @@ private:
 // (already included above: slikui/widgets/env.hpp)
 // (already included above: slikui/widgets/widget.hpp)
 
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -24824,6 +25458,7 @@ public:
         case Event::Type::MouseMove: {
             bool over = bounds.contains(e.pos);
             hover_.target = over && enabled_ ? 1.f : 0.f;
+            if (over && enabled_) note_hovered(); // keys continue from here
             if (over && enabled_ && submenu_ && !submenu_open())
                 open_submenu(); // defined after Menu (needs the complete type)
             return false;
@@ -24836,8 +25471,7 @@ public:
                 else open_submenu();
                 return true;
             }
-            if (action_) action_();
-            if (ctx) ctx->close_popups();
+            activate();
             return true;
         default:
             return false;
@@ -24847,6 +25481,11 @@ public:
     void tick(Time t) override { hover_.advance(t.dt); }
 
     const char* widget_type() const override { return "MenuItem"; }
+
+    const std::string& label() const { return label_; }
+    // Run the item as if chosen: open its submenu with the first row
+    // highlighted (keyboard), or run the action and close the menus.
+    void activate();
 
     void theme_changed() override { valid_ = false; } // scale/font may have changed
 
@@ -24868,6 +25507,7 @@ private:
     bool submenu_open() const;
     Menu* owner_menu();
     void note_opened_from(Menu* m) { opened_from_ = m; }
+    void note_hovered();
 
     void refresh() const {
         if (valid_ || !ctx) return;
@@ -24896,6 +25536,13 @@ private:
 // ---------------------------------------------------------------------------
 // Menu - vertical list of MenuItems inside a bordered panel. Build once, open
 // many times: open_for() pushes this object onto the popup stack.
+//
+// Keyboard (an open menu gets key presses before the focused widget): Up/
+// Down move the highlight (wrapping, skipping disabled rows), Home/End jump
+// to the ends, a letter jumps to the next row starting with it, Enter/Space
+// choose, Right opens a submenu, Left closes one, Escape closes the menu. In
+// a MenuBar menu, Right/Left at the top level switch to the next/previous
+// menu.
 // ---------------------------------------------------------------------------
 class Menu : public Panel {
 public:
@@ -24949,6 +25596,12 @@ public:
         return *this;
     }
 
+    // The highlighted row (hovered, or picked with the keys), or null.
+    MenuItem* active_item() const { return active_; }
+    // Highlight the first / last enabled row (opening from the keyboard).
+    void highlight_first() { set_active(step(nullptr, +1)); }
+    void highlight_last() { set_active(step(nullptr, -1)); }
+
     // Open beside `anchor` (a MenuBar title or a parent-menu item) with menu
     // stack discipline: everything above the anchor's popup closes first.
     // The menu takes its Context from the anchor - standalone menus aren't
@@ -24975,9 +25628,13 @@ public:
                 if (auto* it = dynamic_cast<MenuItem*>(c.get())) it->hover_ = Anim{0, 0, 15};
             if (opened_item_) opened_item_->note_opened_from(nullptr);
             opened_item_ = nullptr;
+            active_ = nullptr;
+            parent_item_ = nullptr;
             if (on_close_) on_close_();
             return true;
         }
+        if (e.type == Event::Type::KeyPress) return on_key(e);
+        if (e.type == Event::Type::TextInput) return true; // letters jump rows
         if (e.type == Event::Type::MouseMove && ctx && opened_item_ &&
             ctx->popup_open(opened_item_->submenu_) &&
             !opened_item_->bounds.contains(e.pos)) {
@@ -25002,6 +25659,85 @@ public:
 
 private:
     friend class MenuItem;
+    friend class MenuBar;
+
+    std::vector<MenuItem*> items() const {
+        std::vector<MenuItem*> out;
+        for (const auto& c : children)
+            if (auto* it = dynamic_cast<MenuItem*>(c.get()); it && it->visible) out.push_back(it);
+        return out;
+    }
+    // Next enabled row after `from` in direction `d` (wrapping); from null,
+    // the first (d > 0) or last (d < 0). Null when no row is enabled.
+    MenuItem* step(MenuItem* from, int d) const {
+        std::vector<MenuItem*> v = items();
+        const long n = long(v.size());
+        long i = -1;
+        for (long k = 0; k < n; ++k)
+            if (v[size_t(k)] == from) i = k;
+        if (i < 0) i = d > 0 ? -1 : n;
+        for (long k = 0; k < n; ++k) {
+            i = ((i + d) % n + n) % n;
+            if (v[size_t(i)]->enabled()) return v[size_t(i)];
+        }
+        return nullptr;
+    }
+    void set_active(MenuItem* it) {
+        active_ = it;
+        for (MenuItem* m : items()) {
+            float on = m == it ? 1.f : 0.f;
+            m->hover_.target = on;
+            m->hover_.value = on; // keyboard moves show at once
+        }
+    }
+    bool on_key(const Event& e) {
+        if (e.shortcut_mod()) return false; // chords bubble (shortcuts)
+        switch (e.key) {
+        case Key::Down: set_active(step(active_, +1)); return true;
+        case Key::Up:   set_active(step(active_, -1)); return true;
+        case Key::Home: highlight_first(); return true;
+        case Key::End:  highlight_last(); return true;
+        case Key::Enter:
+        case Key::Space:
+            if (active_ && active_->enabled()) active_->activate();
+            return true;
+        case Key::Right:
+            if (active_ && active_->enabled() && active_->submenu_) active_->activate();
+            else if (bar_step_ && !parent_item_) bar_step_(+1);
+            return true;
+        case Key::Left:
+            if (parent_item_ && ctx) {
+                MenuItem* item = parent_item_; // cleared by PopupClosed
+                ctx->close_popups_above(*item);
+            } else if (bar_step_) {
+                bar_step_(-1);
+            }
+            return true;
+        default:
+            if (e.key >= Key::A && e.key <= Key::Z) {
+                jump_to_letter(char('a' + (int(e.key) - int(Key::A))));
+                return true;
+            }
+            if (e.key >= Key::F1 && e.key <= Key::F12) return false; // F10 closes, ...
+            return true; // an open menu swallows other keys
+        }
+    }
+    void jump_to_letter(char c) {
+        std::vector<MenuItem*> v = items();
+        const long n = long(v.size());
+        long start = -1;
+        for (long k = 0; k < n; ++k)
+            if (v[size_t(k)] == active_) start = k;
+        for (long k = 1; k <= n; ++k) {
+            MenuItem* it = v[size_t(((start + k) % n + n) % n)];
+            const std::string& l = it->label();
+            if (it->enabled() && !l.empty() &&
+                std::tolower(static_cast<unsigned char>(l[0])) == c) {
+                set_active(it);
+                return;
+            }
+        }
+    }
 
     void note_submenu_open(MenuItem* item) {
         if (opened_item_ && opened_item_ != item && ctx &&
@@ -25017,6 +25753,9 @@ private:
     std::function<void()> on_open_, on_close_;
     std::vector<std::unique_ptr<Menu>> owned_submenus_;
     MenuItem* opened_item_ = nullptr; // item whose submenu is currently open
+    MenuItem* active_ = nullptr;      // highlighted row (hover / keys)
+    MenuItem* parent_item_ = nullptr; // while open as a submenu: its item
+    std::function<void(int)> bar_step_; // set by MenuBar: Left/Right switch menus
 
     void attach_submenu(std::string& label, Menu& sub, std::string hint, bool enabled) {
         auto& it = add<MenuItem>(std::move(label), std::function<void()>{},
@@ -25040,6 +25779,25 @@ inline void MenuItem::open_submenu() {
         ctx->close_popups_above(*m);
     }
     ctx->push_popup(*submenu_, *this, PopupDir::Right);
+    submenu_->parent_item_ = this;
+}
+
+inline void MenuItem::activate() {
+    if (!enabled_) return;
+    if (submenu_) {
+        if (!submenu_open()) open_submenu();
+        submenu_->highlight_first();
+        return;
+    }
+    if (action_) action_();
+    if (ctx) ctx->close_popups();
+}
+
+inline void MenuItem::note_hovered() {
+    if (Menu* m = owner_menu()) {
+        if (m->active_ && m->active_ != this) m->active_->hover_.target = 0.f;
+        m->active_ = this;
+    }
 }
 
 inline void MenuItem::close_submenu() {
@@ -25061,6 +25819,13 @@ inline Menu* MenuItem::owner_menu() {
 // ---------------------------------------------------------------------------
 // MenuBar - top strip of menu titles. Click a title to open its menu below it;
 // with a menu already open, moving over another title switches to it.
+//
+// Keyboard: F10 opens the bar's menu from anywhere in its window (focus
+// returns where it was once the menus close). The bar is also one Tab stop
+// (the title last used). Left/Right move
+// between titles; Down, Enter or Space open the menu with its first row
+// highlighted, Up with its last. Inside an open menu, Left/Right switch to
+// the neighbouring menu.
 // ---------------------------------------------------------------------------
 class MenuBar : public Row {
 public:
@@ -25073,7 +25838,8 @@ public:
     Menu& add_menu(std::string title) {
         menus_.push_back(std::make_unique<Menu>(std::move(title)));
         Menu& m = *menus_.back();
-        add<MenuButton>(this, &m);
+        buttons_.push_back(&add<MenuButton>(this, &m));
+        m.bar_step_ = [this, &m](int d) { step_menu(m, d); };
         return m;
     }
 
@@ -25096,6 +25862,18 @@ public:
     const char* widget_type() const override { return "MenuBar"; }
     bool mouse_transparent() const override { return false; } // paints a bar
 
+    // F10 (Context::open_menu_bar): open the Tab-stop title's menu - the
+    // first, or the one last used - with focus on the title.
+    bool activate_menu_bar() override {
+        if (!ctx || buttons_.empty()) return false;
+        MenuButton* b = tab_stop_ ? tab_stop_ : buttons_.front();
+        ctx->close_popups();
+        ctx->set_focus(b);
+        b->open_menu();
+        b->menu_->highlight_first();
+        return true;
+    }
+
     // Implementation detail, public only so Widget::add<MenuButton> can
     // instantiate (nested-private classes are inaccessible in the template).
     class MenuButton : public Widget {
@@ -25103,6 +25881,9 @@ public:
         MenuButton(MenuBar* bar, Menu* menu) : bar_(bar), menu_(menu) {}
 
         bool open() const { return ctx && ctx->popup_open(menu_); }
+
+        // One Tab stop for the whole bar: the title last used.
+        bool focusable() const override { return bar_->tab_stop() == this; }
 
         Size measure(const Constraints& c) override {
             refresh();
@@ -25149,6 +25930,23 @@ public:
                     return true;
                 }
                 return false;
+            case Event::Type::KeyPress:
+                if (!focused) return false;
+                switch (e.key) {
+                case Key::Down:
+                case Key::Enter:
+                case Key::Space:
+                    open_menu();
+                    menu_->highlight_first();
+                    return true;
+                case Key::Up:
+                    open_menu();
+                    menu_->highlight_last();
+                    return true;
+                case Key::Right: bar_->step_focus(this, +1); return true;
+                case Key::Left:  bar_->step_focus(this, -1); return true;
+                default: return false;
+                }
             default:
                 return false;
             }
@@ -25171,14 +25969,55 @@ public:
             valid_ = true;
         }
 
-        MenuBar* bar_; // (reserved: per-bar open-state coordination)
+        friend class MenuBar;
+        MenuBar* bar_;
         Menu* menu_;
         Anim hover_{0, 0, 15};
         mutable text::TextLayout lay_;
         mutable bool valid_ = false;
     };
 
+    // The title that is the bar's Tab stop (the first until another is used).
+    const Widget* tab_stop() const {
+        if (tab_stop_) return tab_stop_;
+        return buttons_.empty() ? nullptr : buttons_.front();
+    }
+
+private:
+    size_t index_of(const Menu& m) const {
+        for (size_t i = 0; i < menus_.size(); ++i)
+            if (menus_[i].get() == &m) return i;
+        return 0;
+    }
+    MenuButton* neighbour(size_t i, int d) const {
+        const long n = long(buttons_.size());
+        return buttons_[size_t(((long(i) + d) % n + n) % n)];
+    }
+    // Left/Right on a focused title: move focus (and the Tab stop).
+    void step_focus(MenuButton* from, int d) {
+        for (size_t i = 0; i < buttons_.size(); ++i)
+            if (buttons_[i] == from) {
+                MenuButton* to = neighbour(i, d);
+                tab_stop_ = to;
+                if (ctx) ctx->set_focus(to);
+                return;
+            }
+    }
+    // Left/Right inside an open bar menu: open the neighbouring one.
+    void step_menu(Menu& m, int d) {
+        if (!ctx || buttons_.empty()) return;
+        MenuButton* to = neighbour(index_of(m), d);
+        const bool focus_follows = ctx->focused() && ctx->focused()->parent == this;
+        ctx->close_popups();
+        tab_stop_ = to;
+        if (focus_follows) ctx->set_focus(to);
+        to->open_menu();
+        to->menu_->highlight_first();
+    }
+
     std::vector<std::unique_ptr<Menu>> menus_;
+    std::vector<MenuButton*> buttons_;
+    MenuButton* tab_stop_ = nullptr;
     Color background_ = Color::transparent();
 };
 
@@ -25191,8 +26030,9 @@ public:
 // Dialog, MessageBox, FileBrowser (floating layer), Toast, StatusBar,
 // LogView, SearchBox, GroupBox, ImageView, CompareView.
 //
-// Dialogs live on Context's dialog layer (above popups; modal dialogs dim
-// the app and trap outside presses). They are borrowed like Menus: build
+// Dialogs live on Context's dialog layer (below popups, so a Dropdown or
+// popover inside a dialog shows over it; modal dialogs dim the app and trap
+// outside presses). They are borrowed like Menus: build
 // once, open/close many times - or hand Context ownership with
 // open_dialog(std::unique_ptr<Dialog>).
 
@@ -25263,7 +26103,9 @@ public:
     IconButton& set_icon_px(float px) { icon_px_ = px; return *this; }
     IconButton& on_click(std::function<void()> f) { on_click_ = std::move(f); return *this; }
 
-    bool focusable() const override { return true; }
+    // Off for decorative icons (SearchBox's magnifier): no Tab stop.
+    IconButton& set_focusable(bool on) { focusable_ = on; return *this; }
+    bool focusable() const override { return focusable_; }
 
     Size measure(const Constraints& c) override {
         return c.clamp({icon_px_ + pad_h_ * 2,
@@ -25366,6 +26208,7 @@ private:
     Anim hover_{0, 0, 15}, pressed_{0, 0, 25};
     bool armed_ = false;
     std::function<void()> on_click_;
+    bool focusable_ = true;
 };
 
 // ---------------------------------------------------------------------------
@@ -25630,6 +26473,9 @@ public:
         Widget::add(std::make_unique<IconButton>(Icon::Search));
         icon_ = static_cast<IconButton*>(children[0].get());
         icon_->set_variant(Button::Variant::Ghost);
+        // Decorative by default: Tab goes straight to the field. An app that
+        // gives icon_button() an action can set_focusable(true) it.
+        icon_->set_focusable(false);
         auto field = std::make_unique<TextField>();
         field_ = field.get();
         Widget::add(std::move(field));
@@ -25647,8 +26493,8 @@ public:
         });
     }
 
-    SearchBox& set_text(std::string t) {
-        field_->set_text(std::move(t));
+    SearchBox& set_text(std::string t, bool fire_callback = false) {
+        field_->set_text(std::move(t), fire_callback); // fires through the field
         clear_->visible = !field_->text().empty();
         return *this;
     }
@@ -25752,6 +26598,7 @@ public:
         for (auto& ch : text)
             if (ch == '\n' || ch == '\r') ch = ' ';
         lines_.push_back({std::move(text), level});
+        if (back_ > 0) ++back_; // scrolled back: keep the same lines in view
         if (lines_.size() > kMaxLines) {
             lines_.erase(lines_.begin(),
                          lines_.begin() + long(lines_.size() - kMaxLines));
@@ -25762,10 +26609,41 @@ public:
     }
     LogView& clear() {
         lines_.clear();
+        back_ = 0;
         lays_valid_ = false;
         return *this;
     }
     size_t line_count() const { return lines_.size(); }
+
+    // Scrollback, in lines above the newest: 0 (the default) follows the
+    // tail as lines arrive; scrolled back, the view holds its place.
+    size_t scrollback() const { return std::min(back_, max_back()); }
+    LogView& set_scrollback(size_t lines) { back_ = lines; return *this; }
+
+    // Wheel, and keyboard when focused (or hovered with nothing focused):
+    // Up/Down a line, PageUp/PageDown a page, Home the oldest line, End
+    // back to the tail.
+    bool focusable() const override { return true; }
+
+    bool on_event(const Event& e) override {
+        // Nothing to scroll back: wheel and keys go on to a parent.
+        if (max_back() == 0) return false;
+        if (e.type == Event::Type::Scroll && bounds.contains(e.pos)) {
+            scroll_by(long(std::lround(e.scroll.y * 3.f)));
+            return true;
+        }
+        if (e.type != Event::Type::KeyPress || e.shortcut_mod()) return false;
+        const long page = std::max(1L, long(shown_rows()) - 1);
+        switch (e.key) {
+        case Key::Up:       scroll_by(1); return true;
+        case Key::Down:     scroll_by(-1); return true;
+        case Key::PageUp:   scroll_by(page); return true;
+        case Key::PageDown: scroll_by(-page); return true;
+        case Key::Home:     back_ = max_back(); return true;
+        case Key::End:      back_ = 0; return true;
+        default:            return false;
+        }
+    }
 
     Size measure(const Constraints& c) override {
         // Layouts are built here (not in paint) so new glyphs reach the font
@@ -25784,11 +26662,12 @@ public:
         env.list.hollow_rect(bounds, t.border, t.border_width, t.radius);
         if (line_h <= 0) return;
         size_t shown = size_t(std::fmax(bounds.h / line_h, 1.f));
-        size_t first = lines_.size() > shown ? lines_.size() - shown : 0;
+        size_t end = lines_.size() - scrollback(); // one past the last line shown
+        size_t first = end > shown ? end - shown : 0;
 
         env.list.push_clip(bounds);
         float y = bounds.y;
-        for (size_t i = first; i < lines_.size(); ++i) {
+        for (size_t i = first; i < end; ++i) {
             const auto& lay = lays_[i];
             float text_h = lay.size.h * inv;
             for (const auto& pg : lay.glyphs) {
@@ -25825,6 +26704,19 @@ private:
     }
     float ui_scale_inv() const { return 1.f / ui_scale(); }
 
+    size_t shown_rows() const {
+        float line_h = line_height_ * ui_scale_inv();
+        return line_h > 0 ? size_t(std::fmax(bounds.h / line_h, 1.f)) : 1;
+    }
+    size_t max_back() const {
+        size_t shown = shown_rows();
+        return lines_.size() > shown ? lines_.size() - shown : 0;
+    }
+    void scroll_by(long lines) { // > 0: toward older lines
+        long b = long(scrollback()) + lines;
+        back_ = size_t(std::clamp(b, 0L, long(max_back())));
+    }
+
     void refresh_layouts() const {
         if (lays_valid_ || !ctx) return;
         const Theme& t = ctx->theme();
@@ -25838,6 +26730,7 @@ private:
     }
 
     std::vector<Line> lines_;
+    size_t back_ = 0; // scrollback (lines above the newest); see scrollback()
     mutable std::vector<text::TextLayout> lays_;
     mutable float line_height_ = 0;
     mutable bool lays_valid_ = false;
@@ -28067,7 +28960,7 @@ private:
 // Keep the three #define lines in this exact form: those parsers rely on it.
 
 #define SLIKUI_VERSION_MAJOR 0
-#define SLIKUI_VERSION_MINOR 6
+#define SLIKUI_VERSION_MINOR 7
 #define SLIKUI_VERSION_PATCH 0
 
 #define SLIKUI_VERSION_STR_(x) #x

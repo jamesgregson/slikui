@@ -16,6 +16,7 @@
 #include "slikui/widgets/env.hpp"
 #include "slikui/widgets/widget.hpp"
 
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -197,6 +198,7 @@ public:
         case Event::Type::MouseMove: {
             bool over = bounds.contains(e.pos);
             hover_.target = over && enabled_ ? 1.f : 0.f;
+            if (over && enabled_) note_hovered(); // keys continue from here
             if (over && enabled_ && submenu_ && !submenu_open())
                 open_submenu(); // defined after Menu (needs the complete type)
             return false;
@@ -209,8 +211,7 @@ public:
                 else open_submenu();
                 return true;
             }
-            if (action_) action_();
-            if (ctx) ctx->close_popups();
+            activate();
             return true;
         default:
             return false;
@@ -220,6 +221,11 @@ public:
     void tick(Time t) override { hover_.advance(t.dt); }
 
     const char* widget_type() const override { return "MenuItem"; }
+
+    const std::string& label() const { return label_; }
+    // Run the item as if chosen: open its submenu with the first row
+    // highlighted (keyboard), or run the action and close the menus.
+    void activate();
 
     void theme_changed() override { valid_ = false; } // scale/font may have changed
 
@@ -241,6 +247,7 @@ private:
     bool submenu_open() const;
     Menu* owner_menu();
     void note_opened_from(Menu* m) { opened_from_ = m; }
+    void note_hovered();
 
     void refresh() const {
         if (valid_ || !ctx) return;
@@ -269,6 +276,13 @@ private:
 // ---------------------------------------------------------------------------
 // Menu - vertical list of MenuItems inside a bordered panel. Build once, open
 // many times: open_for() pushes this object onto the popup stack.
+//
+// Keyboard (an open menu gets key presses before the focused widget): Up/
+// Down move the highlight (wrapping, skipping disabled rows), Home/End jump
+// to the ends, a letter jumps to the next row starting with it, Enter/Space
+// choose, Right opens a submenu, Left closes one, Escape closes the menu. In
+// a MenuBar menu, Right/Left at the top level switch to the next/previous
+// menu.
 // ---------------------------------------------------------------------------
 class Menu : public Panel {
 public:
@@ -322,6 +336,12 @@ public:
         return *this;
     }
 
+    // The highlighted row (hovered, or picked with the keys), or null.
+    MenuItem* active_item() const { return active_; }
+    // Highlight the first / last enabled row (opening from the keyboard).
+    void highlight_first() { set_active(step(nullptr, +1)); }
+    void highlight_last() { set_active(step(nullptr, -1)); }
+
     // Open beside `anchor` (a MenuBar title or a parent-menu item) with menu
     // stack discipline: everything above the anchor's popup closes first.
     // The menu takes its Context from the anchor - standalone menus aren't
@@ -348,9 +368,13 @@ public:
                 if (auto* it = dynamic_cast<MenuItem*>(c.get())) it->hover_ = Anim{0, 0, 15};
             if (opened_item_) opened_item_->note_opened_from(nullptr);
             opened_item_ = nullptr;
+            active_ = nullptr;
+            parent_item_ = nullptr;
             if (on_close_) on_close_();
             return true;
         }
+        if (e.type == Event::Type::KeyPress) return on_key(e);
+        if (e.type == Event::Type::TextInput) return true; // letters jump rows
         if (e.type == Event::Type::MouseMove && ctx && opened_item_ &&
             ctx->popup_open(opened_item_->submenu_) &&
             !opened_item_->bounds.contains(e.pos)) {
@@ -375,6 +399,85 @@ public:
 
 private:
     friend class MenuItem;
+    friend class MenuBar;
+
+    std::vector<MenuItem*> items() const {
+        std::vector<MenuItem*> out;
+        for (const auto& c : children)
+            if (auto* it = dynamic_cast<MenuItem*>(c.get()); it && it->visible) out.push_back(it);
+        return out;
+    }
+    // Next enabled row after `from` in direction `d` (wrapping); from null,
+    // the first (d > 0) or last (d < 0). Null when no row is enabled.
+    MenuItem* step(MenuItem* from, int d) const {
+        std::vector<MenuItem*> v = items();
+        const long n = long(v.size());
+        long i = -1;
+        for (long k = 0; k < n; ++k)
+            if (v[size_t(k)] == from) i = k;
+        if (i < 0) i = d > 0 ? -1 : n;
+        for (long k = 0; k < n; ++k) {
+            i = ((i + d) % n + n) % n;
+            if (v[size_t(i)]->enabled()) return v[size_t(i)];
+        }
+        return nullptr;
+    }
+    void set_active(MenuItem* it) {
+        active_ = it;
+        for (MenuItem* m : items()) {
+            float on = m == it ? 1.f : 0.f;
+            m->hover_.target = on;
+            m->hover_.value = on; // keyboard moves show at once
+        }
+    }
+    bool on_key(const Event& e) {
+        if (e.shortcut_mod()) return false; // chords bubble (shortcuts)
+        switch (e.key) {
+        case Key::Down: set_active(step(active_, +1)); return true;
+        case Key::Up:   set_active(step(active_, -1)); return true;
+        case Key::Home: highlight_first(); return true;
+        case Key::End:  highlight_last(); return true;
+        case Key::Enter:
+        case Key::Space:
+            if (active_ && active_->enabled()) active_->activate();
+            return true;
+        case Key::Right:
+            if (active_ && active_->enabled() && active_->submenu_) active_->activate();
+            else if (bar_step_ && !parent_item_) bar_step_(+1);
+            return true;
+        case Key::Left:
+            if (parent_item_ && ctx) {
+                MenuItem* item = parent_item_; // cleared by PopupClosed
+                ctx->close_popups_above(*item);
+            } else if (bar_step_) {
+                bar_step_(-1);
+            }
+            return true;
+        default:
+            if (e.key >= Key::A && e.key <= Key::Z) {
+                jump_to_letter(char('a' + (int(e.key) - int(Key::A))));
+                return true;
+            }
+            if (e.key >= Key::F1 && e.key <= Key::F12) return false; // F10 closes, ...
+            return true; // an open menu swallows other keys
+        }
+    }
+    void jump_to_letter(char c) {
+        std::vector<MenuItem*> v = items();
+        const long n = long(v.size());
+        long start = -1;
+        for (long k = 0; k < n; ++k)
+            if (v[size_t(k)] == active_) start = k;
+        for (long k = 1; k <= n; ++k) {
+            MenuItem* it = v[size_t(((start + k) % n + n) % n)];
+            const std::string& l = it->label();
+            if (it->enabled() && !l.empty() &&
+                std::tolower(static_cast<unsigned char>(l[0])) == c) {
+                set_active(it);
+                return;
+            }
+        }
+    }
 
     void note_submenu_open(MenuItem* item) {
         if (opened_item_ && opened_item_ != item && ctx &&
@@ -390,6 +493,9 @@ private:
     std::function<void()> on_open_, on_close_;
     std::vector<std::unique_ptr<Menu>> owned_submenus_;
     MenuItem* opened_item_ = nullptr; // item whose submenu is currently open
+    MenuItem* active_ = nullptr;      // highlighted row (hover / keys)
+    MenuItem* parent_item_ = nullptr; // while open as a submenu: its item
+    std::function<void(int)> bar_step_; // set by MenuBar: Left/Right switch menus
 
     void attach_submenu(std::string& label, Menu& sub, std::string hint, bool enabled) {
         auto& it = add<MenuItem>(std::move(label), std::function<void()>{},
@@ -413,6 +519,25 @@ inline void MenuItem::open_submenu() {
         ctx->close_popups_above(*m);
     }
     ctx->push_popup(*submenu_, *this, PopupDir::Right);
+    submenu_->parent_item_ = this;
+}
+
+inline void MenuItem::activate() {
+    if (!enabled_) return;
+    if (submenu_) {
+        if (!submenu_open()) open_submenu();
+        submenu_->highlight_first();
+        return;
+    }
+    if (action_) action_();
+    if (ctx) ctx->close_popups();
+}
+
+inline void MenuItem::note_hovered() {
+    if (Menu* m = owner_menu()) {
+        if (m->active_ && m->active_ != this) m->active_->hover_.target = 0.f;
+        m->active_ = this;
+    }
 }
 
 inline void MenuItem::close_submenu() {
@@ -434,6 +559,13 @@ inline Menu* MenuItem::owner_menu() {
 // ---------------------------------------------------------------------------
 // MenuBar - top strip of menu titles. Click a title to open its menu below it;
 // with a menu already open, moving over another title switches to it.
+//
+// Keyboard: F10 opens the bar's menu from anywhere in its window (focus
+// returns where it was once the menus close). The bar is also one Tab stop
+// (the title last used). Left/Right move
+// between titles; Down, Enter or Space open the menu with its first row
+// highlighted, Up with its last. Inside an open menu, Left/Right switch to
+// the neighbouring menu.
 // ---------------------------------------------------------------------------
 class MenuBar : public Row {
 public:
@@ -446,7 +578,8 @@ public:
     Menu& add_menu(std::string title) {
         menus_.push_back(std::make_unique<Menu>(std::move(title)));
         Menu& m = *menus_.back();
-        add<MenuButton>(this, &m);
+        buttons_.push_back(&add<MenuButton>(this, &m));
+        m.bar_step_ = [this, &m](int d) { step_menu(m, d); };
         return m;
     }
 
@@ -469,6 +602,18 @@ public:
     const char* widget_type() const override { return "MenuBar"; }
     bool mouse_transparent() const override { return false; } // paints a bar
 
+    // F10 (Context::open_menu_bar): open the Tab-stop title's menu - the
+    // first, or the one last used - with focus on the title.
+    bool activate_menu_bar() override {
+        if (!ctx || buttons_.empty()) return false;
+        MenuButton* b = tab_stop_ ? tab_stop_ : buttons_.front();
+        ctx->close_popups();
+        ctx->set_focus(b);
+        b->open_menu();
+        b->menu_->highlight_first();
+        return true;
+    }
+
     // Implementation detail, public only so Widget::add<MenuButton> can
     // instantiate (nested-private classes are inaccessible in the template).
     class MenuButton : public Widget {
@@ -476,6 +621,9 @@ public:
         MenuButton(MenuBar* bar, Menu* menu) : bar_(bar), menu_(menu) {}
 
         bool open() const { return ctx && ctx->popup_open(menu_); }
+
+        // One Tab stop for the whole bar: the title last used.
+        bool focusable() const override { return bar_->tab_stop() == this; }
 
         Size measure(const Constraints& c) override {
             refresh();
@@ -522,6 +670,23 @@ public:
                     return true;
                 }
                 return false;
+            case Event::Type::KeyPress:
+                if (!focused) return false;
+                switch (e.key) {
+                case Key::Down:
+                case Key::Enter:
+                case Key::Space:
+                    open_menu();
+                    menu_->highlight_first();
+                    return true;
+                case Key::Up:
+                    open_menu();
+                    menu_->highlight_last();
+                    return true;
+                case Key::Right: bar_->step_focus(this, +1); return true;
+                case Key::Left:  bar_->step_focus(this, -1); return true;
+                default: return false;
+                }
             default:
                 return false;
             }
@@ -544,14 +709,55 @@ public:
             valid_ = true;
         }
 
-        MenuBar* bar_; // (reserved: per-bar open-state coordination)
+        friend class MenuBar;
+        MenuBar* bar_;
         Menu* menu_;
         Anim hover_{0, 0, 15};
         mutable text::TextLayout lay_;
         mutable bool valid_ = false;
     };
 
+    // The title that is the bar's Tab stop (the first until another is used).
+    const Widget* tab_stop() const {
+        if (tab_stop_) return tab_stop_;
+        return buttons_.empty() ? nullptr : buttons_.front();
+    }
+
+private:
+    size_t index_of(const Menu& m) const {
+        for (size_t i = 0; i < menus_.size(); ++i)
+            if (menus_[i].get() == &m) return i;
+        return 0;
+    }
+    MenuButton* neighbour(size_t i, int d) const {
+        const long n = long(buttons_.size());
+        return buttons_[size_t(((long(i) + d) % n + n) % n)];
+    }
+    // Left/Right on a focused title: move focus (and the Tab stop).
+    void step_focus(MenuButton* from, int d) {
+        for (size_t i = 0; i < buttons_.size(); ++i)
+            if (buttons_[i] == from) {
+                MenuButton* to = neighbour(i, d);
+                tab_stop_ = to;
+                if (ctx) ctx->set_focus(to);
+                return;
+            }
+    }
+    // Left/Right inside an open bar menu: open the neighbouring one.
+    void step_menu(Menu& m, int d) {
+        if (!ctx || buttons_.empty()) return;
+        MenuButton* to = neighbour(index_of(m), d);
+        const bool focus_follows = ctx->focused() && ctx->focused()->parent == this;
+        ctx->close_popups();
+        tab_stop_ = to;
+        if (focus_follows) ctx->set_focus(to);
+        to->open_menu();
+        to->menu_->highlight_first();
+    }
+
     std::vector<std::unique_ptr<Menu>> menus_;
+    std::vector<MenuButton*> buttons_;
+    MenuButton* tab_stop_ = nullptr;
     Color background_ = Color::transparent();
 };
 

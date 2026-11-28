@@ -2,8 +2,9 @@
 // Dialog, MessageBox, FileBrowser (floating layer), Toast, StatusBar,
 // LogView, SearchBox, GroupBox, ImageView, CompareView.
 //
-// Dialogs live on Context's dialog layer (above popups; modal dialogs dim
-// the app and trap outside presses). They are borrowed like Menus: build
+// Dialogs live on Context's dialog layer (below popups, so a Dropdown or
+// popover inside a dialog shows over it; modal dialogs dim the app and trap
+// outside presses). They are borrowed like Menus: build
 // once, open/close many times - or hand Context ownership with
 // open_dialog(std::unique_ptr<Dialog>).
 #pragma once
@@ -216,6 +217,9 @@ public:
         Widget::add(std::make_unique<IconButton>(Icon::Search));
         icon_ = static_cast<IconButton*>(children[0].get());
         icon_->set_variant(Button::Variant::Ghost);
+        // Decorative by default: Tab goes straight to the field. An app that
+        // gives icon_button() an action can set_focusable(true) it.
+        icon_->set_focusable(false);
         auto field = std::make_unique<TextField>();
         field_ = field.get();
         Widget::add(std::move(field));
@@ -233,8 +237,8 @@ public:
         });
     }
 
-    SearchBox& set_text(std::string t) {
-        field_->set_text(std::move(t));
+    SearchBox& set_text(std::string t, bool fire_callback = false) {
+        field_->set_text(std::move(t), fire_callback); // fires through the field
         clear_->visible = !field_->text().empty();
         return *this;
     }
@@ -338,6 +342,7 @@ public:
         for (auto& ch : text)
             if (ch == '\n' || ch == '\r') ch = ' ';
         lines_.push_back({std::move(text), level});
+        if (back_ > 0) ++back_; // scrolled back: keep the same lines in view
         if (lines_.size() > kMaxLines) {
             lines_.erase(lines_.begin(),
                          lines_.begin() + long(lines_.size() - kMaxLines));
@@ -348,10 +353,41 @@ public:
     }
     LogView& clear() {
         lines_.clear();
+        back_ = 0;
         lays_valid_ = false;
         return *this;
     }
     size_t line_count() const { return lines_.size(); }
+
+    // Scrollback, in lines above the newest: 0 (the default) follows the
+    // tail as lines arrive; scrolled back, the view holds its place.
+    size_t scrollback() const { return std::min(back_, max_back()); }
+    LogView& set_scrollback(size_t lines) { back_ = lines; return *this; }
+
+    // Wheel, and keyboard when focused (or hovered with nothing focused):
+    // Up/Down a line, PageUp/PageDown a page, Home the oldest line, End
+    // back to the tail.
+    bool focusable() const override { return true; }
+
+    bool on_event(const Event& e) override {
+        // Nothing to scroll back: wheel and keys go on to a parent.
+        if (max_back() == 0) return false;
+        if (e.type == Event::Type::Scroll && bounds.contains(e.pos)) {
+            scroll_by(long(std::lround(e.scroll.y * 3.f)));
+            return true;
+        }
+        if (e.type != Event::Type::KeyPress || e.shortcut_mod()) return false;
+        const long page = std::max(1L, long(shown_rows()) - 1);
+        switch (e.key) {
+        case Key::Up:       scroll_by(1); return true;
+        case Key::Down:     scroll_by(-1); return true;
+        case Key::PageUp:   scroll_by(page); return true;
+        case Key::PageDown: scroll_by(-page); return true;
+        case Key::Home:     back_ = max_back(); return true;
+        case Key::End:      back_ = 0; return true;
+        default:            return false;
+        }
+    }
 
     Size measure(const Constraints& c) override {
         // Layouts are built here (not in paint) so new glyphs reach the font
@@ -370,11 +406,12 @@ public:
         env.list.hollow_rect(bounds, t.border, t.border_width, t.radius);
         if (line_h <= 0) return;
         size_t shown = size_t(std::fmax(bounds.h / line_h, 1.f));
-        size_t first = lines_.size() > shown ? lines_.size() - shown : 0;
+        size_t end = lines_.size() - scrollback(); // one past the last line shown
+        size_t first = end > shown ? end - shown : 0;
 
         env.list.push_clip(bounds);
         float y = bounds.y;
-        for (size_t i = first; i < lines_.size(); ++i) {
+        for (size_t i = first; i < end; ++i) {
             const auto& lay = lays_[i];
             float text_h = lay.size.h * inv;
             for (const auto& pg : lay.glyphs) {
@@ -411,6 +448,19 @@ private:
     }
     float ui_scale_inv() const { return 1.f / ui_scale(); }
 
+    size_t shown_rows() const {
+        float line_h = line_height_ * ui_scale_inv();
+        return line_h > 0 ? size_t(std::fmax(bounds.h / line_h, 1.f)) : 1;
+    }
+    size_t max_back() const {
+        size_t shown = shown_rows();
+        return lines_.size() > shown ? lines_.size() - shown : 0;
+    }
+    void scroll_by(long lines) { // > 0: toward older lines
+        long b = long(scrollback()) + lines;
+        back_ = size_t(std::clamp(b, 0L, long(max_back())));
+    }
+
     void refresh_layouts() const {
         if (lays_valid_ || !ctx) return;
         const Theme& t = ctx->theme();
@@ -424,6 +474,7 @@ private:
     }
 
     std::vector<Line> lines_;
+    size_t back_ = 0; // scrollback (lines above the newest); see scrollback()
     mutable std::vector<text::TextLayout> lays_;
     mutable float line_height_ = 0;
     mutable bool lays_valid_ = false;

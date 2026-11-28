@@ -56,6 +56,8 @@ A bordered, rounded container - a `Container` that paints a surface.
 
 ## Expander / Accordion
 
+Keyboard: Space or Enter toggles a focused Expander. Only its header takes focus; clicks in the body don't.
+
 | API | Signature |
 |-----|-----------|
 | `Expander::set_title` | `(std::string)` |
@@ -68,6 +70,8 @@ Closed `Expander` children get zero frames and skip hit-testing - collapsing
 is free.
 
 ## Splitter
+
+Keyboard: Tab or a click on the divider focuses the Splitter (clicks in the panes don't). The arrow keys along the split then move the divider 10 px (Shift: 50 px), and Home/End move it to the ends.
 
 | API | Signature |
 |-----|-----------|

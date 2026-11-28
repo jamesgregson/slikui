@@ -1,7 +1,8 @@
 # Shells & dialogs
 
-Floating shells live on their own layer above popups: dialogs and message
-boxes, toasts, the status bar, the log console, and the image viewers.
+Floating shells live on their own layer above the tree and below popups (so
+a dropdown list inside a dialog shows over it): dialogs and message boxes,
+toasts, the status bar, the log console, and the image viewers.
 `GroupBox` and `SearchBox` are pictured here too - they are simple composites
 (a titled `Panel` and a `TextField` with magnifier/clear) that share the
 family's capture.
@@ -81,6 +82,8 @@ A titled panel - a `Panel` with a caption, for grouping related controls.
 
 ## SearchBox
 
+The magnifier is decorative and not a Tab stop. If you give `icon_button()` an action, call `set_focusable(true)` on it.
+
 A `TextField` with a magnifier icon and a clear button. `on_change` fires on
 every edit, `on_submit` on Enter.
 
@@ -99,6 +102,8 @@ every edit, `on_submit` on Enter.
 ![searchbox](../images/searchbox.png)
 
 ## LogView
+
+Scrollback: the wheel scrolls, and so do Up/Down (a line), PageUp/PageDown (a page), Home (the oldest line) and End (back to the newest) while the log is focused or hovered. At the newest line the view follows new entries; scrolled back, it holds its place. `scrollback()` / `set_scrollback(lines)`.
 
 A severity-colored autoscrolling console - pair it with `StatusBar` for
 feedback, or feed it event logs from demo panels (the showcase does exactly

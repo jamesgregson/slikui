@@ -198,6 +198,8 @@ public:
         tooltip_dismissed_ = false;
         hover_since_ = -1;
         inside_press_ = false;
+        focus_visible_ = false;
+        menu_bar_ = menu_return_ = nullptr;
         popups_.clear();  // popup widgets may hold callbacks
         dialogs_.clear(); // dialog entries (owned dialogs move to closing_)
         toasts_.clear();  // owned toast widgets
@@ -214,12 +216,48 @@ public:
         {
             Busy busy(*this); // focus notifications flush when this closes
             handle_event(e);
+            end_menu_session_if_closed();
         }
         flush_closing();
     }
 
+    // Open the menu bar of the active layer (the topmost modal dialog, else
+    // the tree) from the keyboard: its menu opens with the first row
+    // highlighted and focus on the title. When the menus close again - an
+    // item chosen, Escape, a click elsewhere - focus returns to where it
+    // was. F10 calls this; apps may bind other keys to it (e.g. a bare Alt
+    // press, which hosts don't report as a key). False when the layer has
+    // no visible menu bar.
+    bool open_menu_bar() {
+        Busy busy(*this);
+        Widget* layer = topmost_modal();
+        if (!layer) layer = root_.get();
+        if (!layer) return false;
+        Widget* back = focused_;
+        Widget* bar = find_menu_bar(*layer);
+        if (!bar) return false;
+        focus_visible_ = true;
+        menu_bar_ = bar;
+        menu_return_ = back && !inside(back, bar) ? back : nullptr;
+        return true;
+    }
+
     Widget* focused() { return focused_; }
     Widget* hovered() { return hover_; }
+
+    // True while focus should be drawn (a focus ring): from keyboard
+    // navigation (Tab, arrows, Home/End, PageUp/PageDown) until the next
+    // mouse press. Clicking a widget focuses it without a ring, like
+    // :focus-visible on the web. Apps may set it, e.g. after focusing a
+    // field in code for a keyboard user.
+    bool focus_visible() const { return focus_visible_; }
+    void set_focus_visible(bool v) { focus_visible_ = v; }
+
+    // Scroll every scrolling ancestor of `w` so `r` (absolute, usually part
+    // of `w`) is in view - e.g. a list keeping its keyboard selection visible.
+    void reveal_rect(Widget& w, Rect r) {
+        for (Widget* p = w.parent; p; p = p->parent) r.y -= p->scroll_into_view(r);
+    }
 
     // Moves keyboard focus. The widget losing focus receives FocusLost and
     // the one gaining it FocusGained (no bubbling). Notifications are queued
@@ -253,6 +291,7 @@ public:
 private:
     void tick_pass(Time t) {
         now_ = t.now;
+        end_menu_session_if_closed(); // menus closed by app code between events
         if (!(theme_ == seen_theme_)) { // zoom, preset, palette edit
             seen_theme_ = theme_;
             if (root_) root_->theme_changed_tree();
@@ -295,12 +334,13 @@ public:
         DrawList list;
         const PaintEnv env{list, theme_, fonts_.body(), &fonts_, {0, 0, frame_.x, frame_.y}};
         if (clear) list.rect({0, 0, frame_.x, frame_.y}, theme_.background);
+        // Layers, bottom to top: tree, toasts, modal dim, dialogs, popups.
         if (root_) root_->paint_tree(env);
-        for (auto& p : popups_) p.widget->paint_tree(env);
         for (auto& ts : toasts_) ts.widget->paint_tree(env);
-        if (Widget* modal = topmost_modal()) // dim everything under dialogs
+        if (topmost_modal()) // dim everything under dialogs
             list.rect({0, 0, frame_.x, frame_.y}, Color::black().faded(.45f));
         for (auto& d : dialogs_) d.widget->paint_tree(env);
+        for (auto& p : popups_) p.widget->paint_tree(env);
         // After painting: widgets that lay out text in paint() (Slider's
         // value) rasterize new glyphs into the atlas there, and the sink
         // must see them this frame, not the next.
@@ -311,12 +351,18 @@ public:
 
     // --- popups ---
     //
-    // Popups float above the tree and are dismissed by clicking outside,
+    // Popups float above the tree - and above dialogs, so a Dropdown or
+    // popover opened inside a dialog shows over it - and are dismissed by
+    // clicking outside,
     // Escape (topmost only), or FocusLost. They form a stack - a submenu is
     // pushed above its parent menu - and clicks are resolved against the
     // topmost popup containing the cursor: everything above it closes, the
     // popup itself stays (unless the click lands outside every popup, which
     // closes the whole stack).
+    //
+    // Closing a popup that holds keyboard focus hands focus back to the
+    // widget focused when it opened (a Dropdown opened from the keyboard,
+    // Escape out of its list: focus is on the Dropdown again).
     //
     // Two ownership flavors: owned popups (tooltips, Dropdown) are destroyed
     // by Context on close; borrowed popups (Menu) stay owned by the caller and
@@ -325,12 +371,14 @@ public:
         Widget::WidgetPtr owned(w.release());
         Widget& ref = *owned;
         popups_.push_back(Popup{std::move(owned), &ref, nullptr, pos, PopupDir::Below});
+        popups_.back().restore_focus = focused_;
         attach_tree(ref);
         layout_popup(popups_.back());
         return ref;
     }
     Widget& push_popup(Widget& w, Vec2 pos) {
         popups_.push_back(Popup{nullptr, &w, nullptr, pos, PopupDir::Below});
+        popups_.back().restore_focus = focused_;
         attach_tree(w);
         layout_popup(popups_.back());
         return w;
@@ -341,12 +389,14 @@ public:
         Widget::WidgetPtr owned(w.release());
         Widget& ref = *owned;
         popups_.push_back(Popup{std::move(owned), &ref, &anchor, {}, dir});
+        popups_.back().restore_focus = focused_;
         attach_tree(ref);
         layout_popup(popups_.back());
         return ref;
     }
     Widget& push_popup(Widget& w, Widget& anchor, PopupDir dir) {
         popups_.push_back(Popup{nullptr, &w, &anchor, {}, dir});
+        popups_.back().restore_focus = focused_;
         attach_tree(w);
         layout_popup(popups_.back());
         return w;
@@ -399,12 +449,18 @@ public:
 
     // --- dialogs ---
     //
-    // Floating shell windows ABOVE the popup layer (Dialog, MessageBox,
-    // FileBrowser - widgets/dialogs.hpp). Borrowed entries are app-owned and
-    // must outlive their stay; owned entries are destroyed on close. A modal
-    // dialog dims the app and traps presses outside it.
+    // Floating shell windows above the tree and toasts, below popups
+    // (Dialog, MessageBox, FileBrowser - widgets/shells.hpp). Borrowed
+    // entries are app-owned and must outlive their stay; owned entries are
+    // destroyed on close. A modal dialog dims the app and traps presses
+    // outside it (and outside the popups opened over it).
+    //
+    // Opening or closing a dialog closes the popup stack: a menu or popover
+    // that opened the dialog would otherwise sit above it, and a popup
+    // opened from inside a closing dialog would outlive it.
     template <class D>
     Widget& open_dialog(std::unique_ptr<D> d) {
+        close_popups();
         D& ref = *d; // D is complete at the call site
         Widget::WidgetPtr owned(d.release());
         dialogs_.push_back(DialogEntry{std::move(owned), &ref, ref.modal()});
@@ -415,6 +471,7 @@ public:
     // Borrowed flavor: the app keeps the dialog alive (like Menu).
     template <class D>
     Widget& open_dialog(D& d) {
+        close_popups();
         dialogs_.push_back(DialogEntry{nullptr, &d, d.modal()});
         attach_tree(d);
         layout_dialog(dialogs_.back());
@@ -424,6 +481,7 @@ public:
         Busy busy(*this);
         for (size_t i = dialogs_.size(); i-- > 0;) {
             if (dialogs_[i].widget == &d) {
+                close_popups();
                 if (focused_ && inside(focused_, dialogs_[i].widget))
                     set_focus(nullptr);
                 focus_notes_.push_back({dialogs_[i].widget, Event::Type::PopupClosed});
@@ -464,7 +522,8 @@ public:
     // Transient corner notices: pushed owned, stacked upward from the
     // bottom-right corner (newest at the bottom), removed automatically after
     // `seconds` (measured from the last tick's time). Toasts are their own
-    // layer - painted above popups, below dialogs - and are passive: never
+    // layer - painted above the tree, below dialogs and popups - and are
+    // passive: never
     // hit-tested, so clicks, hover and wheel pass through to what is under
     // them, and they neither close nor are closed by the popup stack.
     Widget& push_toast(std::unique_ptr<Widget> w, double seconds) {
@@ -588,6 +647,7 @@ private:
         Vec2 pos;
         PopupDir dir = PopupDir::Below;
         std::shared_ptr<void> hold; // see hold_while_open
+        Widget* restore_focus = nullptr; // focused when pushed (see retire_popup)
     };
 
     static bool inside(Widget* w, Widget* root) {
@@ -667,12 +727,16 @@ private:
             if (t == w) t = nullptr;
         for (auto& n : focus_notes_)
             if (n.widget == w) n.widget = nullptr;
+        if (menu_bar_ == w) menu_bar_ = nullptr;
+        if (menu_return_ == w) menu_return_ = nullptr;
         // A popup anchored to it stays where it is, unanchored.
-        for (auto& p : popups_)
+        for (auto& p : popups_) {
             if (p.anchor == w) {
                 p.anchor = nullptr;
                 p.pos = {p.widget->bounds.x, p.widget->bounds.y};
             }
+            if (p.restore_focus == w) p.restore_focus = nullptr;
+        }
     }
     friend void context_forget(Context* ctx, const Widget* w) noexcept;
     friend bool context_detach(Context* ctx, Widget& w);
@@ -691,6 +755,15 @@ private:
     friend void context_attach(Context* ctx, Widget& w);
 
     static size_t key_index(Key k) { return size_t(k) & 0xFF; }
+    static bool is_navigation_key(Key k) {
+        switch (k) {
+        case Key::Up: case Key::Down: case Key::Left: case Key::Right:
+        case Key::Home: case Key::End: case Key::PageUp: case Key::PageDown:
+            return true;
+        default:
+            return false;
+        }
+    }
 
     // Topmost widget under `pos`, ignoring mouse capture.
     Widget* hit_test_uncaptured(Vec2 pos) {
@@ -754,11 +827,16 @@ private:
         if (k + 1 < long(popups_.size())) popups_.resize(size_t(k + 1));
     }
 
-    // A popup is leaving the stack: drop focus inside it, queue its
-    // PopupClosed, and defer an owned popup's destruction past that
-    // notification (closing_ is cleared after the notes flush).
+    // A popup is leaving the stack: move focus inside it back to where it
+    // was when the popup opened, queue its PopupClosed, and defer an owned
+    // popup's destruction past that notification (closing_ is cleared after
+    // the notes flush).
     void retire_popup(Popup& p) {
-        if (focused_ && inside(focused_, p.widget)) set_focus(nullptr);
+        if (focused_ && inside(focused_, p.widget)) {
+            Widget* back = p.restore_focus;
+            if (back && (inside(back, p.widget) || !on_screen_tree(back))) back = nullptr;
+            set_focus(back);
+        }
         focus_notes_.push_back({p.widget, Event::Type::PopupClosed});
         if (p.owned) closing_.push_back(std::move(p.owned));
         if (p.hold) closing_holds_.push_back({p.widget, std::move(p.hold)});
@@ -906,13 +984,13 @@ private:
 
     Widget* hit_test(Vec2 pos) {
         if (mouse_capture_) return mouse_capture_;
-        for (auto it = dialogs_.rbegin(); it != dialogs_.rend(); ++it)
-            if (Widget* w = hit_test_in(*it->widget, pos)) return w;
         for (auto it = popups_.rbegin(); it != popups_.rend(); ++it) {
-            // Popups float above the root tree; the topmost one wins so a
-            // submenu overlapping its parent menu gets the click.
+            // Popups float above dialogs and the root tree; the topmost one
+            // wins so a submenu overlapping its parent menu gets the click.
             if (Widget* w = hit_test_in(*it->widget, pos)) return w;
         }
+        for (auto it = dialogs_.rbegin(); it != dialogs_.rend(); ++it)
+            if (Widget* w = hit_test_in(*it->widget, pos)) return w;
         return root_ ? hit_test_in(*root_, pos) : nullptr;
     }
 
@@ -950,14 +1028,28 @@ private:
         return w.bounds.contains(pos) ? &w : nullptr;
     }
 
+    // The widget a click on `w` focuses: `w` itself, or the nearest
+    // focusable ancestor that takes focus from child clicks.
     Widget* nearest_focusable(Widget* w) {
-        while (w && !w->focusable()) w = w->parent;
-        return w;
+        if (w && w->focusable()) return w;
+        for (w = w ? w->parent : nullptr; w; w = w->parent)
+            if (w->focusable()) return w->focus_on_child_click() ? w : nullptr;
+        return nullptr;
     }
 
     void cycle_focus(bool backwards) {
+        // Tab order follows the layers: tree, dialogs, popups. A modal
+        // dialog confines it to itself, the dialogs above it and the popups.
         std::vector<Widget*> focusables;
-        collect_focusables(root_.get(), focusables);
+        size_t first_dialog = 0;
+        for (size_t i = dialogs_.size(); i-- > 0;)
+            if (dialogs_[i].modal) {
+                first_dialog = i;
+                break;
+            }
+        if (!topmost_modal()) collect_focusables(root_.get(), focusables);
+        for (size_t i = first_dialog; i < dialogs_.size(); ++i)
+            collect_focusables(dialogs_[i].widget, focusables);
         for (auto& p : popups_) collect_focusables(p.widget, focusables);
         if (focusables.empty()) return;
         const size_t n = focusables.size();
@@ -967,16 +1059,14 @@ private:
         size_t next;
         if (backwards) next = cur == n ? n - 1 : (cur + n - 1) % n;
         else next = cur == n ? 0 : (cur + 1) % n;
+        focus_visible_ = true;
         set_focus(focusables[next]);
         reveal(focusables[next]);
     }
 
     // Scroll every scrolling ancestor so `w` is in view (inner first; each
     // ancestor sees the frame shifted by the scrolls already applied).
-    void reveal(Widget* w) {
-        Rect r = w->bounds;
-        for (Widget* p = w->parent; p; p = p->parent) r.y -= p->scroll_into_view(r);
-    }
+    void reveal(Widget* w) { reveal_rect(*w, w->bounds); }
 
     void collect_focusables(Widget* w, std::vector<Widget*>& out) {
         if (!w || !w->visible) return;
@@ -997,6 +1087,11 @@ private:
     // widget they kept alive, to hand back if it reopened).
     std::vector<std::pair<const Widget*, std::shared_ptr<void>>> closing_holds_;
     bool inside_press_ = false; // mouse button held from a press inside the tree
+    bool focus_visible_ = false; // see focus_visible()
+    // Keyboard menu-bar session (open_menu_bar): the bar, and the widget
+    // focused before it, to return to when its menus close.
+    Widget* menu_bar_ = nullptr;
+    Widget* menu_return_ = nullptr;
     Widget* mouse_capture_ = nullptr;
 
     // Liveness token handed to attached widgets (see Widget::ctx_alive_).
@@ -1013,6 +1108,35 @@ private:
         for (const auto& d : dialogs_)
             if (d.widget == w) return true;
         return false;
+    }
+    // True when `w` is in a layer being shown: the root tree, an open popup
+    // or an open dialog (not a retired popup awaiting destruction).
+    // Depth-first: the first visible widget that opens as a menu bar.
+    static Widget* find_menu_bar(Widget& w) {
+        if (!w.visible) return nullptr;
+        if (w.activate_menu_bar()) return &w;
+        for (auto& c : w.children)
+            if (Widget* hit = find_menu_bar(*c)) return hit;
+        return nullptr;
+    }
+    // A keyboard menu-bar session ends when its menus have all closed:
+    // focus left on the bar's title goes back where it was before F10.
+    void end_menu_session_if_closed() {
+        if (!menu_bar_ || !popups_.empty()) return;
+        Widget* bar = menu_bar_;
+        Widget* back = menu_return_;
+        menu_bar_ = menu_return_ = nullptr;
+        if (focused_ && inside(focused_, bar)) set_focus(back && on_screen_tree(back) ? back : nullptr);
+    }
+    bool focus_in_popup() const {
+        for (const auto& p : popups_)
+            if (inside(focused_, p.widget)) return true;
+        return false;
+    }
+    bool on_screen_tree(const Widget* w) const {
+        if (!w) return false;
+        while (w->parent) w = w->parent;
+        return w == root_.get() || on_screen(w);
     }
     std::vector<FocusNote> focus_notes_;
     int busy_ = 0;
@@ -1036,7 +1160,7 @@ private:
     // global accelerators (see add_shortcut)
     std::vector<Shortcut> shortcuts_;
 
-    // floating shell layer above popups + toast expiry tracking
+    // floating shell layer (below popups) + toast expiry tracking
     std::vector<DialogEntry> dialogs_;
     std::vector<ToastEntry> toasts_;
     Theme seen_theme_; // theme as of the last tick (theme_changed detection)
@@ -1063,6 +1187,10 @@ private:
 // Free accessor used by Widget::ui_scale() (Context is complete here).
 inline float theme_scale_of(const Context* ctx) {
     return ctx ? ctx->theme().scale : 1.f;
+}
+
+inline bool context_focus_visible(const Context* ctx) {
+    return ctx && ctx->focus_visible();
 }
 
 // Called from ~Widget (Context is complete here).
@@ -1193,16 +1321,20 @@ inline void Context::handle_event(const Event& e) {
         if (Widget* hit = hit_test(e.pos)) dispatch(*hit, e);
         return;
     case T::TextInput:
+        // An open popup gets first refusal, like KeyPress: typing a menu
+        // letter must not also type into the field behind the menu.
+        if (!popups_.empty() && !(focused_ && focus_in_popup()))
+            if (popups_.back().widget->on_event(e)) return;
         if (focused_) dispatch(*focused_, e); // text goes to the focused field
         return;
     case T::KeyPress: {
         if (e.key == Key::Escape) {
-            if (!dialogs_.empty()) {
-                close_dialog(*dialogs_.back().widget); // dialogs unwind first
-                return;
-            }
             if (has_popups()) {
                 close_topmost_popup(); // submenus unwind one level per Esc
+                return;
+            }
+            if (!dialogs_.empty()) {
+                close_dialog(*dialogs_.back().widget); // then dialogs
                 return;
             }
             set_focus(nullptr);
@@ -1220,9 +1352,25 @@ inline void Context::handle_event(const Event& e) {
                 }
             }
         }
+        // An open popup gets the keys first unless focus is already inside
+        // one: a Menu opened by click, right-click or a MenuBar navigates
+        // with the arrow keys without taking focus. Unconsumed keys fall
+        // through to the usual target.
+        if (!popups_.empty() && !(focused_ && focus_in_popup())) {
+            if (popups_.back().widget->on_event(e)) return;
+        }
+        // F10 opens the menu bar (or, with a popup open, closes the stack).
+        if (e.key == Key::F10 && e.mods == 0) {
+            if (has_popups()) {
+                close_popups();
+                return;
+            }
+            if (open_menu_bar()) return;
+        }
         // Focused widget first; with nothing focused, the widget under the
         // pointer (key events carry no position of their own).
         Widget* target = focused_ ? focused_ : hover_;
+        if (focused_ && is_navigation_key(e.key)) focus_visible_ = true;
         if (target) {
             key_down_[key_index(e.key)] = true;
             dispatch(*target, e);
@@ -1269,10 +1417,28 @@ inline void Context::handle_press(const Event& in) {
         press_target_[b] = nullptr;
         swallow_release_[b] = false;
     }
+    focus_visible_ = false; // pointer interaction: no focus ring
 
     if (tooltip_open_) {
         close_tooltip();
         hover_since_ = -1;
+    }
+
+    // A press outside every popup closes the whole stack (and does nothing
+    // else); a press inside one dispatches into it untouched - menu items
+    // manage their own sub-stack. Popups sit above dialogs, so this comes
+    // before the modal trap: a Dropdown list hanging past a modal dialog's
+    // edge stays clickable, and a press on the dimmed backdrop closes it.
+    const bool in_popup = topmost_popup_containing(e.pos) >= 0;
+    if (has_popups() && !in_popup) {
+        close_popups();
+        return;
+    }
+
+    // A modal dialog traps presses outside it (and its popups) - including
+    // right-clicks, so the app behind it opens no context menu.
+    if (Widget* modal = topmost_modal()) {
+        if (!in_popup && !inside_hit_any(*modal, e.pos)) return;
     }
 
     // Right-click opens the nearest ancestor's context menu, if any; the
@@ -1290,25 +1456,17 @@ inline void Context::handle_press(const Event& in) {
         }
     }
 
-    // A modal dialog traps presses outside it.
-    if (Widget* modal = topmost_modal()) {
-        if (!inside_hit_any(*modal, e.pos)) return;
-    }
     Widget* hit = hit_test(e.pos);
     if (!hit) {
         if (b == MouseLeft) set_focus(nullptr);
         return;
     }
-    // A press outside every popup closes the whole stack; a press inside one
-    // dispatches into it untouched - menu items manage their own sub-stack.
-    if (has_popups() && topmost_popup_containing(e.pos) < 0) {
-        close_popups();
-        return;
-    }
     inside_press_ = true;
     if (tracked) press_target_[b] = hit;
     dispatch(*hit, e);
-    if (b == MouseLeft)
+    // Focus what was pressed - unless the press closed the popup it was in
+    // (a Dropdown row): focus then stays where the close put it.
+    if (b == MouseLeft && on_screen_tree(hit))
         if (Widget* f = nearest_focusable(hit)) set_focus(f);
 }
 

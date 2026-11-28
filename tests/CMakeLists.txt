@@ -12,6 +12,7 @@ add_executable(slikui_tests
   test_text.cpp
   test_golden.cpp
   test_input.cpp
+  test_keyboard.cpp
   test_textures.cpp
   test_batcher.cpp)
 target_link_libraries(slikui_tests PRIVATE slikui)

@@ -162,8 +162,9 @@ public:
 
     Radio& on_change(std::function<void(bool)> f) { on_change_ = std::move(f); return *this; }
     Radio& set_checked(bool c, bool fire_callback = false) {
+        const bool changed = c != checked_;
         checked_ = c;
-        if (fire_callback && on_change_) on_change_(checked_);
+        if (fire_callback && changed && on_change_) on_change_(checked_);
         return *this;
     }
     bool checked() const { return checked_; }
@@ -244,8 +245,9 @@ public:
 
     Checkbox& on_change(std::function<void(bool)> f) { on_change_ = std::move(f); return *this; }
     Checkbox& set_checked(bool c, bool fire_callback = false) {
+        const bool changed = c != checked_;
         checked_ = c;
-        if (fire_callback && on_change_) on_change_(checked_);
+        if (fire_callback && changed && on_change_) on_change_(checked_);
         return *this;
     }
     bool checked() const { return checked_; }
@@ -332,10 +334,11 @@ public:
 
     Switch& on_change(std::function<void(bool)> f) { on_change_ = std::move(f); return *this; }
     Switch& set_checked(bool c, bool fire_callback = false) {
+        const bool changed = c != checked_;
         checked_ = c;
         knob_.target = c ? 1.f : 0.f;
         if (!ticked_) knob_.value = knob_.target; // initial state: no slide-in
-        if (fire_callback && on_change_) on_change_(checked_);
+        if (fire_callback && changed && on_change_) on_change_(checked_);
         return *this;
     }
     bool checked() const { return checked_; }
@@ -358,7 +361,9 @@ public:
             set_checked(!checked_, true);
             return true;
         }
-        if (e.type == Event::Type::KeyPress && focused && e.key == Key::Space) {
+        // Space toggles, like a checkbox; Enter too, like a button.
+        if (e.type == Event::Type::KeyPress && focused &&
+            (e.key == Key::Space || e.key == Key::Enter)) {
             set_checked(!checked_, true);
             return true;
         }
@@ -395,7 +400,7 @@ public:
         set_value(value_, false);
         return *this;
     }
-    Slider& set_value(float v, bool fire_callback = true) {
+    Slider& set_value(float v, bool fire_callback = false) {
         v = std::clamp(v, min_, max_);
         if (step_ > 0) v = min_ + std::round((v - min_) / step_) * step_;
         v = std::clamp(v, min_, max_);
@@ -477,11 +482,13 @@ public:
             if (!focused) return false;
             switch (e.key) {
             case Key::Left:
-            case Key::Down: set_value(value_ - key_step()); return true;
+            case Key::Down: set_value(value_ - key_step(), true); return true;
             case Key::Right:
-            case Key::Up:   set_value(value_ + key_step()); return true;
-            case Key::Home: set_value(min_); return true;
-            case Key::End:  set_value(max_); return true;
+            case Key::Up:   set_value(value_ + key_step(), true); return true;
+            case Key::PageDown: set_value(value_ - page_step(), true); return true;
+            case Key::PageUp:   set_value(value_ + page_step(), true); return true;
+            case Key::Home: set_value(min_, true); return true;
+            case Key::End:  set_value(max_, true); return true;
             default: return false;
             }
         default:
@@ -503,6 +510,8 @@ public:
 private:
     bool shows_value() const { return !label_.empty() || fmt_set_; }
     float key_step() const { return step_ > 0 ? step_ : (max_ - min_) / 20.f; }
+    // PageUp/PageDown: a tenth of the range, at least one key step.
+    float page_step() const { return std::fmax(key_step(), (max_ - min_) / 10.f); }
 
     float fraction() const {
         if (max_ <= min_) return 0.f;
@@ -513,7 +522,7 @@ private:
         float x0 = bounds.x + 8, x1 = bounds.right() - 8;
         float frac = x1 > x0 ? clamp01((x - x0) / (x1 - x0)) : 0.f;
         float v = log_ ? min_ * std::pow(max_ / min_, frac) : min_ + frac * (max_ - min_);
-        set_value(v);
+        set_value(v, true);
     }
 
     void refresh_value_text() const {
@@ -553,7 +562,7 @@ public:
         widths_.clear();
         return *this;
     }
-    Segmented& set_selected(long index, bool fire_callback = true) {
+    Segmented& set_selected(long index, bool fire_callback = false) {
         if (index == selected_) return *this;
         selected_ = index;
         if (fire_callback && on_select_ && selected_ >= 0) on_select_(size_t(selected_));
@@ -561,6 +570,10 @@ public:
     }
     long selected() const { return selected_; }
     Segmented& on_select(std::function<void(size_t)> f) { on_select_ = std::move(f); return *this; }
+
+    // Keyboard (when focused): Left/Right select the previous/next segment
+    // (wrapping), Home/End the first/last, firing on_select.
+    bool focusable() const override { return true; }
 
     // Fill: span the parent (a Column's width, a Row's leftover space)
     // instead of hugging the labels; segments then share the width as
@@ -600,7 +613,7 @@ public:
         float total = 0;
         for (size_t i = 0; i < n; ++i) total += (widths_[i] = natural(items_[i]));
         if (n == 0) return;
-        if (total <= area.w) {
+        if (total <= area.w + 0.01f) { // slack: see text::kFitSlack
             if (fill_) even_out(area.w);
             return;
         }
@@ -662,10 +675,21 @@ public:
         case Event::Type::MousePress:
             if (e.button == MouseLeft && enabled && bounds.contains(e.pos)) {
                 long idx = index_at(e.pos.x);
-                if (idx >= 0) set_selected(idx);
+                if (idx >= 0) set_selected(idx, true);
                 return true;
             }
             return false;
+        case Event::Type::KeyPress: {
+            if (!focused || !enabled || items_.empty()) return false;
+            const long n = long(items_.size()), cur = selected_;
+            switch (e.key) {
+            case Key::Right: set_selected(cur < 0 ? 0 : (cur + 1) % n, true); return true;
+            case Key::Left:  set_selected(cur < 0 ? n - 1 : (cur + n - 1) % n, true); return true;
+            case Key::Home:  set_selected(0, true); return true;
+            case Key::End:   set_selected(n - 1, true); return true;
+            default:         return false;
+            }
+        }
         default:
             return false;
         }

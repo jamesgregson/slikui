@@ -35,7 +35,7 @@ public:
     explicit DragValue(float value = 0, std::string widget_id = {})
         : Widget(std::move(widget_id)), value_(value) {}
 
-    DragValue& set_value(float v, bool fire_callback = true) {
+    DragValue& set_value(float v, bool fire_callback = false) {
         if (has_range_) v = std::clamp(v, min_, max_);
         if (step_ > 0) v = min_ + std::round((v - min_) / step_) * step_;
         if (has_range_) v = std::clamp(v, min_, max_);
@@ -72,6 +72,7 @@ public:
     DragValue& on_change(std::function<void(float)> f) { on_change_ = std::move(f); return *this; }
 
     bool focusable() const override { return true; }
+    bool draws_own_focus() const override { return true; } // accent border
     bool stretch_cross() const override { return false; }
 
     Size measure(const Constraints& c) override {
@@ -113,7 +114,7 @@ public:
         case Event::Type::MouseMove:
             if (dragging_) {
                 if (!dragged_ && std::fabs(e.pos.x - press_x_) > 3) dragged_ = true;
-                if (dragged_) set_value(press_value_ + (e.pos.x - press_x_) * scrub_speed());
+                if (dragged_) set_value(press_value_ + (e.pos.x - press_x_) * scrub_speed(), true);
                 return true;
             }
             hover_.target = bounds.contains(e.pos) ? 1.f : 0.f;
@@ -161,9 +162,9 @@ public:
             if (!focused) return false;
             switch (e.key) {
             case Key::Up:
-            case Key::Right: set_value(value_ + step()); return true;
+            case Key::Right: set_value(value_ + step(), true); return true;
             case Key::Down:
-            case Key::Left:  set_value(value_ - step()); return true;
+            case Key::Left:  set_value(value_ - step(), true); return true;
             case Key::Enter: start_editing(); return true;
             default: return false;
             }
@@ -212,7 +213,7 @@ private:
         const char* s = buffer_.c_str();
         char* end = nullptr;
         double v = std::strtod(s, &end);
-        if (end != s) set_value(float(v));
+        if (end != s) set_value(float(v), true);
         label_valid_ = false;
     }
     void cancel_editing() {
@@ -363,6 +364,13 @@ public:
 
     const char* widget_type() const override { return "ColorPopup"; }
 
+    // The R field: where keyboard focus lands when the picker opens.
+    Widget* first_field() const {
+        return children.empty() || children[0]->children.empty()
+                   ? nullptr
+                   : children[0]->children[0].get();
+    }
+
     static constexpr float kW = 176;
     static constexpr float kH = 198;
     static constexpr float kPad = 8;
@@ -393,15 +401,21 @@ public:
     explicit ColorEdit(Color color = Color::white(), std::string widget_id = {})
         : Widget(std::move(widget_id)), color_(color) {}
 
-    ColorEdit& set_color(Color c, bool fire_callback = true) {
+    ColorEdit& set_color(Color c, bool fire_callback = false) {
+        const bool changed = !(c == color_);
         color_ = c;
-        if (fire_callback && on_change_) on_change_(color_);
+        if (fire_callback && changed && on_change_) on_change_(color_);
         return *this;
     }
     const Color& color() const { return color_; }
     ColorEdit& on_change(std::function<void(Color)> f) { on_change_ = std::move(f); return *this; }
 
     bool stretch_cross() const override { return false; }
+
+    // Keyboard (when focused): Space / Enter open the picker with focus on
+    // its R field (Tab walks R, G, B, A, hex); Escape closes it and focus
+    // comes back here.
+    bool focusable() const override { return true; }
 
     Size measure(const Constraints& c) override { return c.clamp({26.f, 26.f}); }
 
@@ -415,13 +429,19 @@ public:
         switch (e.type) {
         case Event::Type::MousePress:
             if (e.button == MouseLeft && enabled && bounds.contains(e.pos)) {
-                auto popup = std::make_unique<ColorPopup>(this, color_);
-                ctx->push_popup(std::move(popup), {bounds.x, bounds.bottom() + 2});
+                ctx->set_focus(this); // first, so closing the picker returns here
+                open_popup(false);
                 return true;
             }
             return false;
         case Event::Type::MouseMove:
             hover_.target = bounds.contains(e.pos) ? 1.f : 0.f;
+            return false;
+        case Event::Type::KeyPress:
+            if (focused && enabled && (e.key == Key::Space || e.key == Key::Enter)) {
+                open_popup(true);
+                return true;
+            }
             return false;
         default:
             return false;
@@ -440,6 +460,13 @@ public:
     }
 
 private:
+    void open_popup(bool keyboard) {
+        auto popup = std::make_unique<ColorPopup>(this, color_);
+        Widget* first = popup->first_field();
+        ctx->push_popup(std::move(popup), {bounds.x, bounds.bottom() + 2});
+        if (keyboard && first) ctx->set_focus(first);
+    }
+
     Color color_;
     std::function<void(Color)> on_change_;
     Anim hover_{0, 0, 20};

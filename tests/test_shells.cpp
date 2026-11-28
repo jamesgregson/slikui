@@ -8,6 +8,7 @@
 #include "slikui/text/default_font.hpp"
 #include "slikui/widgets/all.hpp"
 
+#include <algorithm>
 #include <memory>
 
 namespace {
@@ -66,7 +67,7 @@ struct Fixture {
 } // namespace
 
 // ---------------------------------------------------------------------------
-// Dialog layer: open/close, above popups, drag, modal trap
+// Dialog layer: open/close, below popups, drag, modal trap
 // ---------------------------------------------------------------------------
 TEST(dialog_open_close_and_layering) {
     Fixture f;
@@ -152,6 +153,197 @@ TEST(modal_dialog_traps_presses_and_dims) {
     CHECK(picked == 1);
     CHECK(clicks == 0);
     CHECK(f.ctx.dialog_count() == 0);
+}
+
+// ---------------------------------------------------------------------------
+// Popups opened over dialogs (Dropdown in a modal, Escape order, Tab scope)
+// ---------------------------------------------------------------------------
+namespace {
+// A modal dialog holding a Dropdown whose list is taller than the space
+// left under the dialog, so it overlaps the dialog AND hangs past its edge.
+struct DropdownDialog {
+    slikui::Dialog* dialog = nullptr;
+    slikui::Dropdown* dropdown = nullptr;
+    explicit DropdownDialog(Fixture& f) {
+        auto dlg = std::make_unique<slikui::Dialog>("Pick");
+        dlg->set_modal(true);
+        dropdown = &dlg->content().add<slikui::Dropdown>();
+        dropdown->set_items({"one", "two", "three", "four", "five", "six"});
+        dlg->content().add<slikui::Label>("below the dropdown");
+        dialog = static_cast<slikui::Dialog*>(&f.ctx.open_dialog(std::move(dlg)));
+        f.frame();
+    }
+    void open(Fixture& f) {
+        slikui::Vec2 c = dropdown->bounds.center();
+        f.click(c.x, c.y);
+        f.frame();
+    }
+};
+} // namespace
+
+TEST(dropdown_in_modal_dialog_paints_and_clicks_above_it) {
+    Fixture f;
+    f.ctx.set_root<slikui::Column>().add<slikui::Button>("app");
+    f.frame();
+    REQUIRE(f.has_font);
+    DropdownDialog d(f);
+    const slikui::Rect dlg = d.dialog->bounds;
+
+    // A point covered by both the dialog and (once open) the list.
+    // Row 0 is selected, so the list shows the accent highlight there.
+    const float px = d.dropdown->bounds.x + 12;
+    const float py = d.dropdown->bounds.bottom() + 14;
+    REQUIRE(dlg.contains({px, py}));
+    d.dropdown->set_selected(0);
+    f.frame();
+    auto before = f.pixel(px, py);
+
+    d.open(f);
+    REQUIRE(f.ctx.popup_count() == 1);
+    const slikui::Rect list = f.ctx.popup(0)->bounds;
+    REQUIRE(list.contains({px, py}));
+    REQUIRE(list.bottom() > dlg.bottom() + 10); // hangs past the dialog
+
+    // The list paints over the dialog (it used to be hidden under it)...
+    CHECK(f.pixel(px, py) != before);
+    // ...and above the modal dim: its pixels
+    // inside the dialog area match its (undimmed) pixels past the dialog's
+    // edge. Under a dialog it would show the dialog body there instead.
+    CHECK(f.pixel(list.x + 3, list.bottom() - 3) == f.pixel(list.x + 3, py));
+
+    // A row below the dialog's edge is clickable despite the modal trap.
+    f.click(list.center().x, list.bottom() - 10);
+    CHECK(d.dropdown->selected() == 5);
+    CHECK(f.ctx.popup_count() == 0);
+    CHECK(f.ctx.dialog_count() == 1);
+
+    // A row over the dialog gets the click too (not the dialog beneath).
+    d.open(f);
+    const slikui::Rect list2 = f.ctx.popup(0)->bounds;
+    f.click(list2.center().x, list2.y + 10);
+    CHECK(d.dropdown->selected() == 0);
+}
+
+TEST(popup_over_modal_closes_on_backdrop_press_and_escape_first) {
+    Fixture f;
+    int clicks = 0;
+    f.ctx.set_root<slikui::Column>().add<slikui::Button>("app").on_click(
+        [&] { ++clicks; });
+    f.frame();
+    REQUIRE(f.has_font);
+    DropdownDialog d(f);
+
+    // Pressing the dimmed backdrop closes the list, not the dialog, and
+    // does not reach the app.
+    d.open(f);
+    REQUIRE(f.ctx.popup_count() == 1);
+    f.click(3, 3);
+    CHECK(f.ctx.popup_count() == 0);
+    CHECK(f.ctx.dialog_count() == 1);
+    CHECK(clicks == 0);
+
+    // Escape unwinds the list first, then the dialog.
+    d.open(f);
+    REQUIRE(f.ctx.popup_count() == 1);
+    f.ctx.handle(f.key(slikui::Key::Escape));
+    CHECK(f.ctx.popup_count() == 0);
+    CHECK(f.ctx.dialog_count() == 1);
+    f.ctx.handle(f.key(slikui::Key::Escape));
+    CHECK(f.ctx.dialog_count() == 0);
+}
+
+TEST(opening_or_closing_a_dialog_closes_popups) {
+    Fixture f;
+    f.ctx.set_root<slikui::Column>().add<slikui::Label>("app");
+    f.frame();
+    REQUIRE(f.has_font);
+
+    slikui::Menu menu;
+    menu.add_item("Open", [] {});
+    f.ctx.open_context_menu(menu, {20, 20});
+    REQUIRE(f.ctx.popup_count() == 1);
+    // A dialog opened while a menu is up would otherwise sit under it.
+    f.ctx.open_dialog(std::make_unique<slikui::Dialog>("New"));
+    CHECK(f.ctx.popup_count() == 0);
+    f.frame();
+
+    // A popup opened from inside the dialog leaves with it.
+    f.ctx.close_dialog(*f.ctx.dialog(0));
+    DropdownDialog d(f);
+    d.open(f);
+    REQUIRE(f.ctx.popup_count() == 1);
+    f.ctx.close_dialog(*d.dialog);
+    CHECK(f.ctx.popup_count() == 0);
+    CHECK(f.ctx.dialog_count() == 0);
+    f.frame();
+}
+
+TEST(modal_dialog_blocks_context_menus_behind_it) {
+    Fixture f;
+    auto& root = f.ctx.set_root<slikui::Column>();
+    slikui::Menu menu;
+    menu.add_item("Behind", [] {});
+    root.add<slikui::Button>("app").set_context_menu(&menu);
+    f.frame();
+    REQUIRE(f.has_font);
+    auto dlg = std::make_unique<slikui::MessageBox>("Confirm", "Sure?");
+    dlg->set_modal(true);
+    f.ctx.open_dialog(std::move(dlg));
+    f.frame();
+
+    f.click(10, 10, slikui::MouseRight); // the app button, under the dim
+    CHECK(f.ctx.popup_count() == 0);
+}
+
+TEST(tab_focus_cycles_inside_modal_dialog) {
+    Fixture f;
+    auto& root = f.ctx.set_root<slikui::Column>();
+    auto& behind = root.add<slikui::TextField>();
+    f.frame();
+    REQUIRE(f.has_font);
+    // Focus targets visited by `n` Tabs (dialogs also hold their close X).
+    auto tabs = [&](int n, std::uint32_t mods = 0) {
+        std::vector<slikui::Widget*> seen;
+        for (int i = 0; i < n; ++i) {
+            f.ctx.handle(f.key(slikui::Key::Tab, mods));
+            seen.push_back(f.ctx.focused());
+        }
+        return seen;
+    };
+    auto has = [](const std::vector<slikui::Widget*>& v, slikui::Widget* w) {
+        return std::find(v.begin(), v.end(), w) != v.end();
+    };
+
+    // Non-modal: Tab reaches the tree and the dialog.
+    auto dlg = std::make_unique<slikui::Dialog>("Fields");
+    auto& a = dlg->content().add<slikui::TextField>();
+    auto& ref = f.ctx.open_dialog(std::move(dlg));
+    f.frame();
+    auto seen = tabs(6);
+    CHECK(has(seen, &behind));
+    CHECK(has(seen, &a));
+    f.ctx.close_dialog(ref);
+    f.ctx.set_focus(&behind);
+
+    // Modal: Tab (and Shift+Tab) stays inside the dialog.
+    auto dlg2 = std::make_unique<slikui::Dialog>("Modal");
+    dlg2->set_modal(true);
+    auto& c = dlg2->content().add<slikui::TextField>();
+    auto& e = dlg2->content().add<slikui::TextField>();
+    auto& modal = f.ctx.open_dialog(std::move(dlg2));
+    f.frame();
+    seen = tabs(6);
+    CHECK(has(seen, &c));
+    CHECK(has(seen, &e));
+    CHECK(!has(seen, &behind));
+    for (auto* w : seen) {
+        bool in_modal = false;
+        for (auto* p = w; p; p = p->parent) in_modal |= p == &modal;
+        CHECK(in_modal);
+    }
+    seen = tabs(6, slikui::ModShift);
+    CHECK(!has(seen, &behind));
+    CHECK(has(seen, &c));
 }
 
 // ---------------------------------------------------------------------------

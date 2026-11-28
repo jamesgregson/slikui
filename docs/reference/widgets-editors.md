@@ -9,7 +9,8 @@ focused. `Vec2Edit`/`Vec3Edit`/`Vec4Edit` give one labeled field per axis and
 **borrow** the caller's `float[N]` - edits write into it and external writes
 mirror back on the next tick (numpy arrays work as-is). `ColorEdit` is a
 swatch that opens an SV square + hue popup with hex and RGBA fields.
-`Segmented` is a compact radio-style row.
+`Segmented` is a compact radio-style row. When focused, Left/Right select the
+previous/next segment (wrapping) and Home/End the first/last.
 
 ## The family, as pictured
 
@@ -123,6 +124,8 @@ and external writes mirror back on the next tick.
 | `on_change` | `(std::function<void()>)` |
 
 ## ColorEdit
+
+Keyboard: Space or Enter opens the picker with focus on its R field. Tab walks R, G, B, A and hex, and Escape closes the picker and returns focus to the swatch.
 
 A swatch that opens an SV square + hue popup with hex and RGBA fields.
 
