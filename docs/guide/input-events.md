@@ -6,6 +6,11 @@ by hand in C++ - the [window layer](backends.md) does it - but the vocabulary
 is the same on every platform and it is exactly what you translate (or
 synthesize in tests) yourself.
 
+To react to what the user does with the built-in widgets, you don't need
+events at all: use their callbacks (`on_click`, `on_change`, ...), see
+[Callbacks](callbacks.md). Events matter when you write your own widget or
+host.
+
 ## The event vocabulary
 
 Hosts send raw input:
@@ -77,6 +82,41 @@ exactly these constructors through the real dispatch path](../images/views.png)
    <kbd>Escape</kbd> clears focus. Tab, Escape and shortcut chords are
    consumed by the Context. A `KeyRelease` is delivered only for a press the
    tree received.
+   The focused widget gets an accent focus ring after keyboard navigation
+   (Tab, arrow keys, Home/End, PageUp/PageDown) and none after a click, like
+   `:focus-visible` on the web (`Context::focus_visible`). Text widgets
+   show focus with their accent border instead. Override
+   `Widget::draws_own_focus`, `focus_rect` or `paint_focus_ring` to change
+   it. Closing a popup that holds focus returns focus to the widget that
+   was focused when it opened.
+   While a popup is open and focus is not inside one, `KeyPress` and
+   `TextInput` go to the topmost popup's root first (a `Menu` uses them to
+   navigate); whatever it doesn't consume continues to the usual target.
+
+### Widget keys
+
+| Widget | Keys (when focused) |
+|--------|---------------------|
+| Button, IconButton | Enter / Space click |
+| Checkbox, Radio | Space toggles |
+| Switch, Expander | Space / Enter toggle |
+| Slider | arrows a step, PageUp/PageDown a tenth, Home/End the ends |
+| DragValue | arrows a step, Enter to type a value, Escape cancels |
+| Vec2Pad | arrows 1% (Shift 10%) |
+| Tabs, Segmented | Left/Right (wrapping), Home/End |
+| ListView, Table | Up/Down, Home/End, PageUp/PageDown; Enter/Space `on_activate` |
+| TreeView | as ListView; Right opens / enters, Left closes / goes to the parent |
+| Dropdown | Up/Down/Home/End step while closed; Space/Enter/Alt+Down open |
+| ColorEdit | Space/Enter open the picker |
+| Menu (open) | Up/Down, Home/End, letters, Enter/Space, Right/Left for submenus |
+| MenuBar | one Tab stop; Left/Right between titles, Down/Enter/Space/Up open; F10 from anywhere |
+| Splitter | arrows along the split 10 px (Shift 50 px), Home/End |
+| LogView | Up/Down, PageUp/PageDown, Home/End scroll back (hovered too) |
+| ScrollArea | Up/Down, PageUp/PageDown, Home/End that a widget inside left unconsumed |
+
+Escape closes the topmost popup, then the topmost dialog, then clears focus.
+F10 opens the menu bar (and closes open popups); focus returns where it was
+once the menus close.
    A focused text widget (`TextField`, `SearchBox`, `TextArea`, a
    `DragValue` being typed into) consumes the `KeyPress` of every key that
    types a character: letters, digits, punctuation, Space and keypad keys,

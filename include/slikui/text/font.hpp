@@ -78,6 +78,13 @@ struct PlacedGlyph {
 
 // One laid-out line. Glyphs [first, last) belong to it; it covers source
 // bytes [byte_begin, byte_end) - including a terminating '\n', if any.
+// Slack (raster px) when deciding whether text fits a width: a widget that
+// sizes itself from text_size() and then lays the text out in that width
+// gets the width back through float round trips (/ scale, + padding,
+// - padding, * scale) and can land a few millionths short. Without slack
+// such exact fits would wrap or elide ("Library" -> "Libr...").
+inline constexpr float kFitSlack = 0.01f;
+
 struct TextLine {
     float baseline = 0;       // y of the baseline in layout space
     float width = 0;          // advance width, trailing spaces excluded
@@ -383,7 +390,7 @@ public:
             if (prev) next_x += self.kern_index(prev, gi, px);
             next_x += self.glyph_index(gi, px, synth).advance;
 
-            if (max_width > 0 && next_x > max_width && cp != ' ' && pen_x > 0) {
+            if (max_width > 0 && next_x > max_width + kFitSlack && cp != ' ' && pen_x > 0) {
                 wrap(byte);
             }
             place(cp, gi, byte);

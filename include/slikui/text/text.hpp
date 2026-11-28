@@ -120,7 +120,8 @@ inline void emit_layout(DrawList& list, const TextLayout& lay, Vec2 top_left, fl
 inline TextLayout layout_fitted(const Font& font, std::string_view s, float px, float wrap,
                                 float ellipsis_w, std::uint8_t flags) {
     TextLayout lay = font.layout(s, px, wrap, flags);
-    if (ellipsis_w <= 0 || wrap > 0 || lay.lines.size() != 1 || lay.lines[0].width <= ellipsis_w)
+    if (ellipsis_w <= 0 || wrap > 0 || lay.lines.size() != 1 ||
+        lay.lines[0].width <= ellipsis_w + kFitSlack)
         return lay;
     std::string_view ell = font.has_glyph(0x2026) ? std::string_view("\xE2\x80\xA6") : "...";
     float ew = font.measure_width(ell, px, flags);

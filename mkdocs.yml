@@ -98,6 +98,7 @@ nav:
       - Python: getting-started/python.md
   - Guides:
       - Core concepts: guide/core-concepts.md
+      - Callbacks: guide/callbacks.md
       - Layout: guide/layout.md
       - Input & events: guide/input-events.md
       - Text & fonts: guide/text-fonts.md

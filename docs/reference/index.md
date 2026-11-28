@@ -3,6 +3,9 @@
 Every widget class, grouped by reference page. All are exported from
 `slikui/widgets/all.hpp` in C++ and the `slikui` module in Python.
 
+For the callbacks each widget offers (`on_click`, `on_change`, ...) and the
+arguments they receive, see the table in [Callbacks](../guide/callbacks.md#every-callback).
+
 ## Controls - [widgets-controls.md](widgets-controls.md)
 
 | Widget | Purpose |

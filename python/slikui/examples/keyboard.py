@@ -47,6 +47,9 @@ class Chip(slikui.Widget):
     def focusable(self):
         return True
 
+    def draws_own_focus(self):
+        return True  # paint() shows focus; no built-in ring on top
+
     def on_event(self, e):
         if e.type in (T.FocusGained, T.FocusLost):
             if self.on_focus:
@@ -118,6 +121,9 @@ class Snake(slikui.Widget):
 
     def focusable(self):
         return True
+
+    def draws_own_focus(self):
+        return True  # paint() shows focus; no built-in ring on top
 
     def on_event(self, e):
         if e.type == T.FocusLost:
@@ -243,9 +249,11 @@ def smoke(app, state, session, log):
     c = _support.Checks(log)
     a, b, cc = state.chips
 
-    # Tab order: field, A, B, C (tree order); Shift+Tab walks back.
+    # Tab order: the page Tabs, field, A, B, C (tree order); Shift+Tab
+    # walks back.
     _support.tap(app, K.Tab)
-    c.ok(state.field.focused, "Tab focuses the text field first")
+    _support.tap(app, K.Tab)
+    c.ok(state.field.focused, "Tab focuses the text field after the page tabs")
     _support.tap(app, K.Tab)
     c.ok(a.focused and state.status.text == "chip A focused",
          "Tab -> chip A (FocusGained updates the status)")

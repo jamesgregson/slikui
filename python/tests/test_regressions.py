@@ -1314,8 +1314,9 @@ def test_temporary_popup_and_dialog_stay_alive_while_open():
     root = ui.set_root(slikui.Column)
     btn = root.add(slikui.Button, "anchor")
     ui.tick(0, 0.1)
-    ui.ctx.push_popup(Pop(), btn, slikui.PopupDir.Below)  # temporaries
+    # Temporaries. Dialog first: opening a dialog closes the popup stack.
     ui.ctx.open_dialog(Dlg("title"))
+    ui.ctx.push_popup(Pop(), btn, slikui.PopupDir.Below)
     for i in range(5):
         gc.collect()
         ui.tick(i * 0.1, 0.1)

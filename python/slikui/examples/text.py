@@ -261,12 +261,12 @@ def smoke(app, state, session, log):
 
     # Narrowing the FitBox wraps onto more lines: the widget grows.
     h0 = state.fit.bounds.h
-    state.width.set_value(140)
+    state.width.set_value(140, True)  # True: run on_change, like a drag
     session.advance(2)
     c.ok(state.fit.width == 140, "slider drives the FitBox width")
     c.ok(state.fit.bounds.h > h0,
          f"narrower box wraps taller ({h0:.0f} -> {state.fit.bounds.h:.0f} px)")
-    state.width.set_value(300)
+    state.width.set_value(300, True)
     session.advance(2)
 
     sb = state.sel.bounds

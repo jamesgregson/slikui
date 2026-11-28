@@ -38,8 +38,13 @@ Owned by the context; destroyed at the end of the event that closes them.
 
 ## Dialogs, toasts
 
-The shell layer above popups - see
-[Shells & dialogs](widgets-shells.md).
+The shell layer between the tree and popups - see
+[Shells & dialogs](widgets-shells.md). Layers, bottom to top: tree, toasts,
+modal dim, dialogs, popups. A `Dropdown`, popover or tooltip opened inside a
+dialog therefore shows over it. Opening or closing a dialog closes the popup
+stack, and Escape closes the topmost popup before the topmost dialog. While a
+modal dialog is open, presses outside it and its popups are ignored, and Tab
+cycles only through it, the dialogs above it and the popups.
 
 | API | Notes |
 |-----|-------|
@@ -50,7 +55,8 @@ The shell layer above popups - see
 | `push_toast(widget, seconds)` | auto-dismissing corner notice; returns the widget |
 | `toast_count()` / `toast(i)` | inspection |
 
-Toasts are their own passive layer (above popups, below dialogs): never
+Toasts are their own passive layer (above the tree, below dialogs and
+popups): never
 hit-tested, so clicks pass through them, and they neither close nor are
 closed by the popup stack. Several toasts stack upward from the
 bottom-right corner, newest lowest.
@@ -60,6 +66,9 @@ bottom-right corner, newest lowest.
 | API | Notes |
 |-----|-------|
 | `focused()` / `set_focus(widget*)` | key/text routing target |
+| `focus_visible()` / `set_focus_visible(bool)` | whether focus rings show: true after keyboard navigation (Tab, arrows, Home/End, PageUp/PageDown), false after a mouse press |
+| `open_menu_bar()` | what F10 does: open the active layer's MenuBar with focus on its title; focus returns when the menus close. False without a menu bar |
+| `reveal_rect(widget, rect)` | scroll `widget`'s scrolling ancestors so `rect` is in view |
 | `capture_mouse(widget*)` / `release_mouse(widget*)` | receive every move/release while dragging |
 | `add_shortcut(Key, mods, fn)` | global accelerator; fires before widget dispatch, modifier required |
 | `clear_shortcuts()` | |

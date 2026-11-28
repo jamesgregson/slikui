@@ -20,10 +20,12 @@ public:
         hover_cursor_ = Cursor::IBeam; // text fields ask for the I-beam
     }
 
-    TextField& set_text(std::string t) {
+    TextField& set_text(std::string t, bool fire_callback = false) {
+        const bool changed = t != text_;
         text_ = std::move(t);
         caret_ = text_.size();
         clear_sel();
+        if (fire_callback && changed && on_change_) on_change_(text_);
         return *this;
     }
     const std::string& text() const { return text_; }
@@ -39,6 +41,7 @@ public:
     }
 
     bool focusable() const override { return true; }
+    bool draws_own_focus() const override { return true; } // accent border
 
     Size measure(const Constraints& c) override {
         refresh_metrics();
@@ -385,10 +388,12 @@ class TextArea : public Widget {
 public:
     explicit TextArea(std::string widget_id = {}) : Widget(std::move(widget_id)) {}
 
-    TextArea& set_text(std::string t) {
+    TextArea& set_text(std::string t, bool fire_callback = false) {
+        const bool changed = t != text_;
         text_ = std::move(t);
         caret_ = text_.size();
         scroll_y_ = 0;
+        if (fire_callback && changed && on_change_) on_change_(text_);
         return *this;
     }
     const std::string& text() const { return text_; }
@@ -400,6 +405,7 @@ public:
     }
 
     bool focusable() const override { return true; }
+    bool draws_own_focus() const override { return true; } // accent border
 
     Size measure(const Constraints& c) override {
         refresh_metrics();

@@ -42,7 +42,11 @@ frame = ui.render()                        # zero-copy (H, W) uint32 ndarray
 `container.add(cls, *args, **props)` constructs the widget and applies
 kwargs: `foo=` resolves to `set_foo`, or to the attribute/method `foo`
 itself when there is no setter (e.g. `on_click=`). A wrong name is a loud
-`AttributeError`, not a silent no-op. Same for `ctx.set_root(cls, ...)`.
+`AttributeError`, not a silent no-op. A tuple that the setter won't take
+as one value is spread across its arguments: `range=(0, 100)` calls
+`set_range(0, 100)`, while `items=("a", "b")` still passes the tuple whole.
+Setters applied this way don't fire callbacks, so `on_change=` and
+`value=` can come in any order. Same for `ctx.set_root(cls, ...)`.
 For your own widget classes, kwargs named in `__init__` go to the
 constructor and the rest to setters: `row.add(Knob, value=3, tooltip="t")`
 calls `Knob(value=3)`, then `set_tooltip("t")`.

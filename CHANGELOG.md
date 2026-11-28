@@ -1,5 +1,128 @@
 # Changelog
 
+## 0.7.0
+
+### Added
+
+- **Keyboard focus ring.** The focused widget draws an accent outline after
+  keyboard navigation (Tab, arrow keys, Home/End, PageUp/PageDown), and not
+  after a click. `Context::focus_visible()` / `set_focus_visible(bool)`
+  (Python `ctx.focus_visible`). Widgets can override `draws_own_focus()`,
+  `focus_rect()` and `paint_focus_ring(env)`. TextField, TextArea and
+  DragValue keep their accent border instead.
+- **`ListView` keyboard navigation.** It is now focusable. Up/Down,
+  Home/End and PageUp/PageDown move the selection, scroll it into view and
+  fire `on_select`. Enter/Space fire `on_activate`.
+  `set_single_click_activate(bool)` makes a single click activate too.
+- **`Dropdown` keyboard navigation.** It is now focusable. While closed,
+  Up/Down and Home/End step the selection. Space, Enter or Alt+Down open the
+  list with focus in it; arrows move the highlight, Enter or a click
+  commits, Escape cancels. `Dropdown::popup_list()`.
+- `Context::reveal_rect(widget, rect)`: scroll a widget's scrolling
+  ancestors so a rect is in view.
+- **Menu keyboard navigation.** Up/Down (wrapping, skipping disabled rows
+  and separators), Home/End, first-letter jumps, Enter/Space to choose,
+  Right/Left to open and close submenus. `Menu::active_item()`,
+  `highlight_first()`, `highlight_last()`, `MenuItem::label()` and
+  `MenuItem::activate()`.
+- **Tabs and Segmented keyboard navigation.** They are now focusable:
+  Left/Right select the previous/next item (wrapping), Home/End the
+  first/last.
+- **TreeView keyboard navigation.** It is now focusable. Up/Down move
+  through the visible rows, Home/End and PageUp/PageDown jump. Right opens a
+  closed row or steps into an open one's first child; Left closes an open
+  row or steps to the parent. New `TreeView::on_activate(fn)`: double-click,
+  or Enter/Space.
+- **Table keyboard navigation.** It is now focusable. Up/Down, Home/End and
+  PageUp/PageDown move the row selection and scroll it into view. New
+  `Table::on_activate(fn)` (double-click, Enter/Space) and
+  `Table::row_rect(i)`.
+- **Keyboard for the remaining widgets.** Switch and Expander also toggle
+  on Enter. Slider: PageUp/PageDown move a tenth of the range. Splitter:
+  focusable (Tab, or a click on the divider), the arrow keys move the
+  divider 10 px (Shift 50 px) and Home/End move it to the ends. Vec2Pad:
+  focusable, the arrow keys nudge 1% (Shift 10%). ColorEdit: focusable,
+  Space/Enter open the picker with focus on its R field, and Escape returns
+  focus to the swatch. ScrollArea scrolls on the Up/Down, PageUp/PageDown
+  and Home/End keys a widget inside leaves unconsumed.
+- **LogView scrollback.** The wheel, Up/Down, PageUp/PageDown and Home/End
+  scroll through older lines. At the newest line it follows new entries;
+  scrolled back, it holds its place. `scrollback()` / `set_scrollback(n)`.
+- `IconButton::set_focusable(bool)`. `Widget::focus_on_child_click()`: a
+  focusable container can decline focus from clicks on its children
+  (Splitter and Expander do).
+- `Widget::draws_own_focus()` is overridable from Python, for custom widgets
+  that paint their own focus indicator.
+- **F10 opens the menu bar** of the active window, or of the topmost modal
+  dialog if it has one. The title used last opens with its first row lit.
+  When the menus close (an item chosen, Escape, a click elsewhere), focus
+  returns to where it was. F10 again, or F10 over any other popup, closes
+  them. `Context::open_menu_bar()` (Python `ctx.open_menu_bar()`) does the
+  same for apps binding other keys; `Widget::activate_menu_bar()` is the
+  hook a menu bar implements.
+- **MenuBar keyboard navigation.** The bar is one Tab stop (the title last
+  used). Left/Right move between titles; Down/Enter/Space open a menu with
+  its first row lit, Up with its last. Inside an open bar menu, Left/Right
+  switch to the neighbouring menu.
+
+### Changed
+
+- **Setters no longer fire callbacks unless asked.** Every setter for a
+  value that a callback reports takes a last `fire_callback` argument,
+  default `false`, and runs the callback only when it is `true` and the
+  value changed. Before, `Slider::set_value`, `DragValue::set_value`,
+  `Vec2Pad::set_value`, `ColorEdit::set_color` and
+  `Segmented::set_selected` fired by default; pass `true` to keep that.
+  `Checkbox`/`Radio`/`Switch::set_checked` no longer fire when the value
+  is unchanged. New `fire_callback` arguments on `TextField`, `TextArea`
+  and `SearchBox::set_text`, `ListView`, `Tabs`, `Dropdown`, `TreeView`
+  and `Table::set_selected`, `TreeView::set_expanded`, `Expander::set_open`
+  and `Splitter::set_fraction`. Python matches (`fire_callback=False`).
+- **Popups are now the top layer, above dialogs.** Order from the bottom:
+  tree, toasts, modal dim, dialogs, popups (menus, `Dropdown` lists,
+  popovers, tooltips). `open_dialog` and `close_dialog` close the popup
+  stack. Escape closes the topmost popup before the topmost dialog.
+- **New Tab stops.** ListView, Dropdown, Tabs, Segmented, TreeView, Table,
+  Splitter, Vec2Pad, ColorEdit, LogView and the MenuBar (one stop for the
+  whole bar) now take keyboard focus, so Tab visits them and clicking them
+  focuses them. SearchBox's magnifier is no longer a Tab stop.
+- Clicking inside an Expander's body no longer focuses the Expander; only
+  its header does.
+- Closing a popup that holds keyboard focus returns focus to the widget
+  focused when it opened (it used to clear focus).
+- **An open popup gets key presses and text input first** unless focus is
+  already inside a popup, so a menu opened by click or right-click responds
+  to the arrow keys. Keys it doesn't consume go to the focused widget as
+  before. An open menu swallows typing, so letters no longer reach a
+  TextField behind it.
+- A click that closes the popup it lands in (a `Dropdown` row) no longer
+  moves focus into the closed popup; focus stays where the close put it.
+
+### Fixed
+
+- **Python builder: tuple keywords for multi-argument setters.**
+  `root.add(slikui.Slider, range=(0, 100))` used to fail because the
+  tuple reached `set_range` as one argument. A tuple that doesn't fit as
+  one argument is now spread across the setter's arguments.
+- **Labels that exactly fit their width no longer elide or wrap.** A widget
+  sized from `text_size()` and drawn back into that width (a `Segmented`
+  segment, a fitted `Label`) gets the width back through float round trips
+  and could land a few millionths of a pixel short. The text then came out
+  as "Libr..." or wrapped its last word, despite the room to spare. Fit
+  checks now allow `text::kFitSlack` (0.01 raster px), and `Segmented`
+  allows the same slack when deciding whether segments keep their natural
+  width.
+- **`Dropdown` lists, popovers and tooltips opened inside a dialog showed
+  under it** (dimmed, for a modal one), and clicks on them went to the
+  dialog. A list hanging past a modal dialog's edge was also blocked by the
+  modal trap. A press on the modal backdrop now closes open popups.
+- Right-clicking the app behind a modal dialog no longer opens a context
+  menu.
+- **Tab focus reaches dialogs and respects modality.** Tab and Shift+Tab used
+  to skip dialog contents (and, with a modal open, moved focus to the app
+  behind it). They now cycle through the tree, dialogs and popups, and a
+  modal dialog confines them to itself, the dialogs above it and the popups.
+
 ## 0.6.0
 
 ### Added

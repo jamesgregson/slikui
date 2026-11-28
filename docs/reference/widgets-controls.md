@@ -51,6 +51,8 @@ hover/press transitions are animated by the theme.
 
 ## Checkbox, Radio, Switch
 
+Keyboard: Space toggles a focused Checkbox, Radio or Switch; Enter toggles a Switch too.
+
 All three are bool controls with `set_checked(bool, bool fire_callback = false)`
 and `on_change(void(bool))`. `Radio` gives you the visuals; exclusivity within
 a group is yours to wire (set the others false in the callback).
@@ -88,6 +90,8 @@ a group is yours to wire (set the others false in the callback).
 | `on_change` | `(std::function<void(bool)>)` |
 
 ## Slider, ProgressBar, Spinner
+
+Keyboard (focused Slider): arrow keys one step, PageUp/PageDown a tenth of the range, Home/End the ends.
 
 `Slider` drives a float range (`set_range`, `set_value`, `on_change`) and can
 carry its own caption row - `set_label` adds a title with a live formatted

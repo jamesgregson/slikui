@@ -74,6 +74,16 @@ void def_setter(nb::class_<W, Bs...>& cls, const char* name, W& (W::*f)(V)) {
             nb::rv_policy::reference, nb::arg("value"));
 }
 
+// Bind a value setter `W& W::f(V, bool fire_callback)`: fire_callback is
+// False by default, as in C++ - a setter changes the widget without calling
+// its callback unless asked to.
+template <typename W, typename... Bs, typename V>
+void def_fire_setter(nb::class_<W, Bs...>& cls, const char* name, W& (W::*f)(V, bool),
+                     const char* arg = "value") {
+    cls.def(name, [f](W& w, V v, bool fire) -> W& { return (w.*f)(std::move(v), fire); },
+            nb::rv_policy::reference, nb::arg(arg), nb::arg("fire_callback") = false);
+}
+
 // ---------------------------------------------------------------------- //
 // Text options: TextOpts as typed keyword-only arguments. align / valign /
 // overflow take the enum or its lowercase name ("center", "ellipsis", ...).
@@ -516,6 +526,7 @@ struct PyWidgetT : Base, PyOwned {
     std::string tooltip_at(Vec2 pos) const override { NB_OVERRIDE(tooltip_at, pos); }
 
     bool focusable() const override { NB_OVERRIDE(focusable); }
+    bool draws_own_focus() const override { NB_OVERRIDE(draws_own_focus); }
 
     // widget_type() returns const char* - NB_OVERRIDE would hand back a
     // dangling pointer (nanobind materializes a temporary for the str ->
@@ -1416,6 +1427,14 @@ NB_MODULE(_slikui, m) {
                      nb::rv_policy::reference)
         .def_prop_ro("hovered", [](Context& c) { return c.hovered(); },
                      nb::rv_policy::reference)
+        .def("open_menu_bar", &Context::open_menu_bar,
+             "Open the active layer's MenuBar from the keyboard, as F10 does: "
+             "its menu opens with focus on the title, and focus returns when "
+             "the menus close. False when there is no menu bar.")
+        .def_prop_rw("focus_visible", &Context::focus_visible, &Context::set_focus_visible,
+                     "True while focus rings show: after keyboard navigation "
+                     "(Tab, arrows, Home/End, PageUp/PageDown) until the next "
+                     "mouse press.")
         .def_prop_ro("root", [](Context& c) { return c.root(); },
                      nb::rv_policy::reference, "The root widget (None before set_root).")
         .def("capture_mouse", [](Context& c, Widget& w) { c.capture_mouse(&w); },
@@ -1612,6 +1631,10 @@ NB_MODULE(_slikui, m) {
              "the pointer through it to the host's scene. Override to return True "
              "in a custom widget that only arranges children.")
         .def("focusable", [](Widget& w) { return w.focusable(); })
+        .def("draws_own_focus", [](Widget& w) { return w.draws_own_focus(); },
+             "Override to return True when paint() already shows keyboard "
+             "focus: no focus ring is drawn over the widget then. The ring "
+             "shows while context.focus_visible (after Tab / arrow keys).")
         .def("tooltip_at", [](Widget& w, Vec2 pos) { return w.tooltip_at(pos); },
              nb::arg("pos"),
              "Override: tooltip text for the pointer at `pos` ('' = none); "
@@ -1835,7 +1858,7 @@ NB_MODULE(_slikui, m) {
                 [](Slider& s, float v, bool fire) -> Slider& {
                     return s.set_value(v, fire);
                 },
-                nb::arg("value"), nb::arg("fire_callback") = true,
+                nb::arg("value"), nb::arg("fire_callback") = false,
                 nb::rv_policy::reference)
            .def_prop_ro("value", &Slider::value);
 
@@ -1854,7 +1877,7 @@ NB_MODULE(_slikui, m) {
                   [](DragValue& d, float v, bool fire) -> DragValue& {
                       return d.set_value(v, fire);
                   },
-                  nb::arg("value"), nb::arg("fire_callback") = true,
+                  nb::arg("value"), nb::arg("fire_callback") = false,
                   nb::rv_policy::reference)
              .def("set_range",
                   [](DragValue& d, float min, float max) -> DragValue& {
@@ -1904,7 +1927,7 @@ NB_MODULE(_slikui, m) {
                   [](ColorEdit& c, Color color, bool fire) -> ColorEdit& {
                       return c.set_color(color, fire);
                   },
-                  nb::arg("color"), nb::arg("fire_callback") = true,
+                  nb::arg("color"), nb::arg("fire_callback") = false,
                   nb::rv_policy::reference)
                .def_prop_ro("color", &ColorEdit::color);
 
@@ -1923,7 +1946,7 @@ NB_MODULE(_slikui, m) {
                   [](Segmented& s, long index, bool fire) -> Segmented& {
                       return s.set_selected(index, fire);
                   },
-                  nb::arg("index"), nb::arg("fire_callback") = true,
+                  nb::arg("index"), nb::arg("fire_callback") = false,
                   nb::rv_policy::reference)
                .def_prop_ro("selected", &Segmented::selected);
 
@@ -1988,6 +2011,7 @@ NB_MODULE(_slikui, m) {
 
     auto iconbutton = nb::class_<IconButton, Widget>(m, "IconButton");
     def_setter(iconbutton, "on_click", &IconButton::on_click);
+    def_setter(iconbutton, "set_focusable", &IconButton::set_focusable);
     iconbutton.def(nb::init<Icon, std::string>(), nb::arg("icon"), nb::arg("id") = "")
         .def("set_icon",
              [](IconButton& b, Icon i) -> IconButton& { return b.set_icon(i); },
@@ -2059,7 +2083,7 @@ NB_MODULE(_slikui, m) {
              [](Vec2Pad& p, Vec2 v, bool fire) -> Vec2Pad& {
                  return p.set_value(v, fire);
              },
-             nb::arg("value"), nb::arg("fire_callback") = true,
+             nb::arg("value"), nb::arg("fire_callback") = false,
              nb::rv_policy::reference)
         .def("set_range",
              [](Vec2Pad& p, Vec2 min, Vec2 max) -> Vec2Pad& {
@@ -2083,6 +2107,7 @@ NB_MODULE(_slikui, m) {
                 "Hover text; '' = the full label when the row shows it elided.");
     def_setter(treeview, "on_select", &TreeView::on_select);
     def_setter(treeview, "on_toggle", &TreeView::on_toggle);
+    def_setter(treeview, "on_activate", &TreeView::on_activate);
     treeview.def("set_natural_width",
                  [](TreeView& t, float w) -> TreeView& { return t.set_natural_width(w); },
                  nb::arg("width"), nb::rv_policy::reference,
@@ -2099,16 +2124,17 @@ NB_MODULE(_slikui, m) {
              },
              nb::arg("rows"), nb::rv_policy::reference)
         .def("set_expanded",
-             [](TreeView& t, size_t index, bool open) -> TreeView& {
-                 return t.set_expanded(index, open);
+             [](TreeView& t, size_t index, bool open, bool fire) -> TreeView& {
+                 return t.set_expanded(index, open, fire);
              },
-             nb::arg("index"), nb::arg("open"), nb::rv_policy::reference)
+             nb::arg("index"), nb::arg("open"), nb::arg("fire_callback") = false,
+             nb::rv_policy::reference)
         .def("expanded", &TreeView::expanded, nb::arg("index"))
         .def("set_selected",
-             [](TreeView& t, long index) -> TreeView& {
-                 return t.set_selected(index);
+             [](TreeView& t, long index, bool fire) -> TreeView& {
+                 return t.set_selected(index, fire);
              },
-             nb::arg("index"), nb::rv_policy::reference)
+             nb::arg("index"), nb::arg("fire_callback") = false, nb::rv_policy::reference)
         .def_prop_ro("selected", &TreeView::selected)
         .def_prop_ro("visible_count", &TreeView::visible_count);
 
@@ -2120,6 +2146,9 @@ NB_MODULE(_slikui, m) {
         .def_rw("width", &Table::ColumnSpec::width)
         .def_rw("right_align", &Table::ColumnSpec::right_align);
     def_setter(table, "on_select", &Table::on_select);
+    def_setter(table, "on_activate", &Table::on_activate);
+    table.def("row_rect", &Table::row_rect, nb::arg("index"),
+              "Absolute rect of row `index` (current layout); empty if out of range.");
     table.def(nb::init<std::string>(), nb::arg("id") = "")
         .def("set_columns",
              [](Table& t, std::vector<Table::ColumnSpec> cols) -> Table& {
@@ -2132,8 +2161,8 @@ NB_MODULE(_slikui, m) {
              },
              nb::arg("rows"), nb::rv_policy::reference)
         .def("set_selected",
-             [](Table& t, long index) -> Table& { return t.set_selected(index); },
-             nb::arg("index"), nb::rv_policy::reference)
+             [](Table& t, long index, bool fire) -> Table& { return t.set_selected(index, fire); },
+             nb::arg("index"), nb::arg("fire_callback") = false, nb::rv_policy::reference)
         .def_prop_ro("selected", &Table::selected);
 
     auto propertygrid = nb::class_<PropertyGrid, Column>(m, "PropertyGrid");
@@ -2191,7 +2220,7 @@ NB_MODULE(_slikui, m) {
     auto textfield = nb::class_<TextField, Widget>(m, "TextField");
     textfield.def_prop_ro("scroll_x", &TextField::scroll_x,
                           "Horizontal scroll of the text (logical px; 0 = start shown).");
-    def_setter(textfield, "set_text", &TextField::set_text);
+    def_fire_setter(textfield, "set_text", &TextField::set_text);
     textfield.def_prop_rw("text",
                           [](TextField& t) { return t.text(); },
                           [](TextField& t, std::string s) { t.set_text(std::move(s)); });
@@ -2201,7 +2230,7 @@ NB_MODULE(_slikui, m) {
     def_setter(textfield, "on_submit", &TextField::on_submit);
 
     auto textarea = nb::class_<TextArea, Widget>(m, "TextArea");
-    def_setter(textarea, "set_text", &TextArea::set_text);
+    def_fire_setter(textarea, "set_text", &TextArea::set_text);
     textarea.def_prop_rw("text",
                          [](TextArea& t) { return t.text(); },
                          [](TextArea& t, std::string s) { t.set_text(std::move(s)); });
@@ -2233,27 +2262,30 @@ NB_MODULE(_slikui, m) {
 
     auto listview = nb::class_<ListView, Widget>(m, "ListView");
     def_setter(listview, "set_items", &ListView::set_items);
-    def_setter(listview, "set_selected", &ListView::set_selected);
+    def_fire_setter(listview, "set_selected", &ListView::set_selected);
     def_setter(listview, "on_select", &ListView::on_select);
     def_setter(listview, "on_activate", &ListView::on_activate);
+    def_setter(listview, "set_single_click_activate", &ListView::set_single_click_activate);
     listview.def_prop_ro("selected", &ListView::selected);
     listview.def("row_rect", &ListView::row_rect, nb::arg("index"),
                  "Absolute rect of item `index` (current layout); empty if out of range.");
 
     auto tabs = nb::class_<Tabs, Widget>(m, "Tabs");
     def_setter(tabs, "set_tabs", &Tabs::set_tabs);
-    def_setter(tabs, "set_selected", &Tabs::set_selected);
+    def_fire_setter(tabs, "set_selected", &Tabs::set_selected);
     def_setter(tabs, "on_change", &Tabs::on_change);
 
     auto dropdown = nb::class_<Dropdown, Widget>(m, "Dropdown");
     def_setter(dropdown, "set_items", &Dropdown::set_items);
     def_setter(dropdown, "set_placeholder", &Dropdown::set_placeholder);
-    def_setter(dropdown, "set_selected", &Dropdown::set_selected);
+    def_fire_setter(dropdown, "set_selected", &Dropdown::set_selected);
     def_setter(dropdown, "on_select", &Dropdown::on_select);
     dropdown.def_prop_ro("selected", &Dropdown::selected);
+    dropdown.def_prop_ro("popup_list", &Dropdown::popup_list, nb::rv_policy::reference,
+                         "The open popup's ListView, or None while closed.");
 
     auto expander = nb::class_<Expander, Container>(m, "Expander");
-    def_setter(expander, "set_open", &Expander::set_open);
+    def_fire_setter(expander, "set_open", &Expander::set_open);
     def_setter(expander, "set_title", &Expander::set_title);
     def_setter(expander, "on_toggle", &Expander::on_toggle);
     expander.def_prop_ro("open", &Expander::open);
@@ -2272,8 +2304,8 @@ NB_MODULE(_slikui, m) {
     splitter.def(nb::init<bool, std::string>(), nb::arg("vertical") = false,
                  nb::arg("id") = "")
         .def("set_fraction",
-             [](Splitter& s, float f) -> Splitter& { return s.set_fraction(f); },
-             nb::arg("fraction"), nb::rv_policy::reference)
+             [](Splitter& s, float f, bool fire) -> Splitter& { return s.set_fraction(f, fire); },
+             nb::arg("fraction"), nb::arg("fire_callback") = false, nb::rv_policy::reference)
         .def("on_change",
              [](Splitter& s, std::function<void(float)> f) -> Splitter& {
                  return s.on_change(std::move(f));
@@ -2382,10 +2414,10 @@ NB_MODULE(_slikui, m) {
     def_setter(searchbox, "on_submit", &SearchBox::on_submit);
     searchbox.def(nb::init<std::string>(), nb::arg("id") = "")
         .def("set_text",
-             [](SearchBox& b, std::string t) -> SearchBox& {
-                 return b.set_text(std::move(t));
+             [](SearchBox& b, std::string t, bool fire) -> SearchBox& {
+                 return b.set_text(std::move(t), fire);
              },
-             nb::arg("text"), nb::rv_policy::reference)
+             nb::arg("text"), nb::arg("fire_callback") = false, nb::rv_policy::reference)
         .def_prop_ro("text",
                      [](SearchBox& b) -> const std::string& { return b.text(); })
         .def("set_placeholder",
@@ -2423,6 +2455,9 @@ NB_MODULE(_slikui, m) {
         .value("Success", LogView::Level::Success)
         .value("Warning", LogView::Level::Warning)
         .value("Error", LogView::Level::Error);
+    def_setter(logview, "set_scrollback", &LogView::set_scrollback);
+    logview.def_prop_ro("scrollback", &LogView::scrollback,
+                        "Lines scrolled back from the newest (0 = following the tail).");
     logview.def(nb::init<std::string>(), nb::arg("id") = "")
         .def("log",
              [](LogView& l, LogView::Level level, std::string text) -> LogView& {

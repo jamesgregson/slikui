@@ -33,8 +33,12 @@ def test_callbacks_fire_without_events():
     assert fired == [True]
 
     slider = root.add(slikui.Slider, 0, 1, on_change=lambda v: fired.append(("s", round(v, 2))))
-    slider.set_value(0.5)  # set_value defaults to firing the callback
+    slider.set_value(0.25)  # setters are silent by default
+    assert ("s", 0.25) not in fired
+    slider.set_value(0.5, True)
     assert ("s", 0.5) in fired
+    slider.set_value(0.5, True)  # no change: no callback
+    assert fired.count(("s", 0.5)) == 1
 
 
 def test_inputs():
@@ -136,3 +140,61 @@ def test_hidscale_framebuffer():
     ui.tick(0.0, 0.0)
     frame = ui.render()
     assert frame.shape == (100, 160)  # logical 80x50 at 2x
+
+
+def test_setters_are_silent_unless_asked():
+    """Every setter for a value a callback reports takes fire_callback,
+    default False, and fires only when the value changes."""
+    ui, root = make_ui()
+    got = []
+    log = lambda tag: (lambda *a: got.append((tag,) + a))
+    cases = [
+        (root.add(slikui.Checkbox, "c", on_change=log("check")), "set_checked", (True,)),
+        (root.add(slikui.Switch, on_change=log("switch")), "set_checked", (True,)),
+        (root.add(slikui.Slider, 0, 10, on_change=log("slider")), "set_value", (3,)),
+        (root.add(slikui.DragValue, 0.0, on_change=log("drag")), "set_value", (2,)),
+        (root.add(slikui.Vec2Pad, on_change=log("pad")), "set_value", (slikui.Vec2(0.1, 0.2),)),
+        (root.add(slikui.ColorEdit, on_change=log("color")), "set_color", (slikui.Color(1, 2, 3),)),
+        (root.add(slikui.Segmented, items=["a", "b"], on_select=log("seg")), "set_selected", (1,)),
+        (root.add(slikui.Tabs, tabs=["a", "b"], on_change=log("tabs")), "set_selected", (1,)),
+        (root.add(slikui.ListView, items=["a", "b"], on_select=log("list")), "set_selected", (1,)),
+        (root.add(slikui.Dropdown, items=["a", "b"], on_select=log("dd")), "set_selected", (1,)),
+        (root.add(slikui.TextField, on_change=log("field")), "set_text", ("hi",)),
+        (root.add(slikui.TextArea, on_change=log("area")), "set_text", ("hi",)),
+        (root.add(slikui.SearchBox, on_change=log("search")), "set_text", ("hi",)),
+        (root.add(slikui.Expander, "e", on_toggle=log("exp")), "set_open", (False,)),
+    ]
+    for w, name, args in cases:
+        getattr(w, name)(*args)
+    assert got == [], got  # silent by default
+
+    for w, name, args in cases:
+        getattr(w, name)(*args, True)  # same value again: still silent
+    assert got == [], got
+
+    expected = []
+    for w, name, args in cases:
+        before = len(got)
+        # a different value, fired
+        alt = {"set_checked": (False,), "set_value": None, "set_color": (slikui.Color(9, 9, 9),),
+               "set_selected": (0,), "set_text": ("yo",), "set_open": (True,)}[name]
+        if alt is None:
+            alt = (slikui.Vec2(0.5, 0.5),) if isinstance(w, slikui.Vec2Pad) else (5,)
+        getattr(w, name)(*alt, True)
+        assert len(got) == before + 1, (name, got[before:])
+
+
+def test_tuple_kwargs_spread_across_setter_arguments():
+    ui, root = make_ui()
+    slider = root.add(slikui.Slider, range=(0, 100), value=40)
+    assert slider.value == 40  # in range only if set_range(0, 100) ran
+    slider.set_value(250)
+    assert slider.value == 100
+    # A setter taking one sequence still gets the tuple whole, not spread.
+    lv = root.add(slikui.ListView, items=("a", "b", "c"))
+    ui.tick(0.0, 1 / 60)
+    assert lv.row_rect(2).h > 0 and lv.row_rect(3).h == 0  # exactly three rows
+    # Neither form fits: the plain call's error is reported.
+    import pytest
+    with pytest.raises(TypeError):
+        root.add(slikui.Slider, range=(1, 2, 3))

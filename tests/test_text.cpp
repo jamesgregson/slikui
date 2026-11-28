@@ -580,3 +580,46 @@ TEST(text_block_hit_test_caret_and_selection) {
     CHECK(count(list, DrawCmd::Type::Glyph) == 14);
     CHECK(list.commands()[0].rect.x >= 50.f);
 }
+
+// ---------------------------------------------------------------------------
+// Exact fits survive float round trips (text::kFitSlack)
+// ---------------------------------------------------------------------------
+TEST(text_exact_fit_neither_elides_nor_wraps) {
+    TextFixture f;
+    REQUIRE(f.has_font);
+    const char* labels[] = {"Curriculum", "Library", "Tools", "Settings", "Inspector"};
+    for (float sc : {1.f, 1.25f, 1.5f, 2.f, 3.f}) {
+        f.ctx.theme().scale = sc;
+        for (const char* l : labels) {
+            const float full = f.ctx.text_size(l).w;
+            // A widget's round trip: natural = text + padding, box = natural - padding.
+            const float box = (full + 24.f) - 2 * 12.f;
+            TextOpts ell;
+            ell.overflow = TextOverflow::Ellipsis;
+            ell.max_width = box;
+            CHECK(f.ctx.text_size(l, ell).w == full); // not cut to "Libr..."
+            TextOpts wrap;
+            wrap.wrap = true;
+            wrap.max_width = box;
+            CHECK(f.ctx.text_size(l, wrap).h == f.ctx.text_size(l).h); // one line
+        }
+    }
+}
+
+TEST(text_segmented_labels_draw_whole_at_natural_width) {
+    // "Library" at scales 1 and 2 used to come out "Libr..." in a
+    // Segmented with room to spare.
+    for (float sc : {1.f, 2.f}) {
+        UploadLog log;
+        Context ctx{log};
+        ctx.set_frame_size({400, 100});
+        REQUIRE(ctx.load_font_memory(text::default_font_data(), text::default_font_size()));
+        ctx.theme().scale = sc;
+        auto& seg = ctx.set_root<Column>().add<Segmented>();
+        seg.set_items({"Curriculum", "Library", "Tools"});
+        ctx.tick(Time{0.5, 0.016});
+        ctx.render();
+        // One glyph per letter: no "..." anywhere.
+        CHECK(count(log.last, DrawCmd::Type::Glyph) == std::string("CurriculumLibraryTools").size());
+    }
+}

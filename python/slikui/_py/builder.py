@@ -2,7 +2,9 @@
 
 No registry to keep in sync: a kwarg name `foo` resolves to the method
 `set_foo`, or to `foo` itself when there is no setter (e.g. `on_click=`).
-A wrong name is a loud AttributeError, not a silent no-op.
+A wrong name is a loud AttributeError, not a silent no-op. A tuple value
+that the setter won't take as one argument is spread across its arguments:
+`range=(0, 100)` calls `set_range(0, 100)`.
 
 Custom widget classes (Python subclasses of slikui.Widget) also take
 constructor keywords: a kwarg named in the class's ``__init__`` signature goes
@@ -24,8 +26,22 @@ def _is_bound(cls):
 def apply_props(widget, props):
     for name, value in props.items():
         fn = getattr(widget, f"set_{name}", None) or getattr(widget, name)
-        fn(value)
+        _call_setter(fn, value)
     return widget
+
+
+def _call_setter(fn, value):
+    """fn(value); a tuple that doesn't fit as one argument is spread across a
+    multi-argument setter: range=(0, 100) -> set_range(0, 100)."""
+    if not isinstance(value, tuple):
+        return fn(value)
+    try:
+        return fn(value)  # a setter taking one tuple-like value (a Vec2, ...)
+    except TypeError as single:
+        try:
+            return fn(*value)
+        except TypeError:
+            raise single from None  # neither fits: report the plain call
 
 
 def _split_ctor_kwargs(cls, props):

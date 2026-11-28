@@ -257,12 +257,20 @@ public:
     explicit Expander(std::string title = {}, std::string widget_id = {})
         : Container(std::move(widget_id)), title_(std::move(title)) {}
 
-    Expander& set_open(bool o) { open_ = o; return *this; }
+    Expander& set_open(bool o, bool fire_callback = false) {
+        const bool changed = o != open_;
+        open_ = o;
+        if (fire_callback && changed && on_toggle_) on_toggle_(open_);
+        return *this;
+    }
     bool open() const { return open_; }
     Expander& set_title(std::string t) { title_ = std::move(t); label_valid_ = false; return *this; }
     Expander& on_toggle(std::function<void(bool)> f) { on_toggle_ = std::move(f); return *this; }
 
     bool focusable() const override { return true; }
+    // Focus is for the header; clicks in the body don't take it.
+    bool focus_on_child_click() const override { return false; }
+    Rect focus_rect() const override { return header_rect_; }
 
     Size measure(const Constraints& c) override {
         refresh_title();
@@ -326,7 +334,8 @@ public:
             set_open_state(!open_);
             return true;
         }
-        if (e.type == Event::Type::KeyPress && focused && e.key == Key::Space) {
+        if (e.type == Event::Type::KeyPress && focused &&
+            (e.key == Key::Space || e.key == Key::Enter)) {
             set_open_state(!open_);
             return true;
         }
@@ -404,9 +413,22 @@ public:
     explicit Splitter(bool vertical = false, std::string widget_id = {})
         : Widget(std::move(widget_id)), vertical_(vertical) {}
 
-    Splitter& set_fraction(float f) { fraction_ = clamp01(f); return *this; }
+    Splitter& set_fraction(float f, bool fire_callback = false) {
+        f = clamp01(f);
+        const bool changed = f != fraction_;
+        fraction_ = f;
+        if (fire_callback && changed && on_change_) on_change_(fraction_);
+        return *this;
+    }
     float fraction() const { return fraction_; }
     Splitter& on_change(std::function<void(float)> f) { on_change_ = std::move(f); return *this; }
+
+    // Keyboard (when focused - Tab, or a click on the divider): the arrow
+    // keys along the split move the divider 10 px (Shift: 50 px), Home/End
+    // to the ends. Clicks inside the panes don't focus the Splitter.
+    bool focusable() const override { return divider_.w > 0 && divider_.h > 0; }
+    bool focus_on_child_click() const override { return false; }
+    Rect focus_rect() const override { return divider_; }
 
     Size measure(const Constraints& c) override {
         Size a{0, 0}, b{0, 0};
@@ -495,6 +517,22 @@ public:
                 return true;
             }
             return false;
+        case Event::Type::KeyPress: {
+            if (!focused || !enabled) return false;
+            const float px = (e.mods & ModShift) ? 50.f : 10.f;
+            const Key less = vertical_ ? Key::Up : Key::Left;
+            const Key more = vertical_ ? Key::Down : Key::Right;
+            float pool = std::fmax((vertical_ ? bounds.h : bounds.w) - kGrab, 1.f);
+            // From the divider's laid-out position (fraction_ may lie past
+            // the 24 px pane minimum that arrange clamps to).
+            float at = ((vertical_ ? divider_.y - bounds.y : divider_.x - bounds.x)) / pool;
+            if (e.key == less) set_fraction_from_key(at - px / pool);
+            else if (e.key == more) set_fraction_from_key(at + px / pool);
+            else if (e.key == Key::Home) set_fraction_from_key(0.f);
+            else if (e.key == Key::End) set_fraction_from_key(1.f);
+            else return false;
+            return true;
+        }
         default:
             return false;
         }
@@ -513,6 +551,14 @@ protected:
 
 private:
     static constexpr float kGrab = 6.f; // divider hit area, logical px
+
+    void set_fraction_from_key(float f) {
+        f = clamp01(f);
+        if (f != fraction_) {
+            fraction_ = f;
+            if (on_change_) on_change_(f);
+        }
+    }
 
     void update_fraction(Vec2 p) {
         float rel = vertical_ ? (p.y - bounds.y) : (p.x - bounds.x);

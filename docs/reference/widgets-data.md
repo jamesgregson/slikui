@@ -46,10 +46,21 @@ click - the screenshot shows it after a simulated press:
 | `ListView::set_items` | `(std::vector<std::string>)` |
 | `ListView::set_selected` | `(long index)` |
 | `ListView::on_select` | `(std::function<void(size_t)>)` |
-| `ListView::on_activate` | `(std::function<void(size_t)>)` - double-click, after `on_select` |
+| `ListView::on_activate` | `(std::function<void(size_t)>)` - double-click (after `on_select`), or Enter / Space on the selection |
+| `ListView::set_single_click_activate` | `(bool)` - a single click activates too (pick lists) |
 | `Tabs::set_tabs` | `(std::vector<std::string>)` |
 | `Tabs::set_selected` / `on_change` | tab index |
 | `Dropdown::set_items` / `set_placeholder` / `set_selected` / `on_select` | like ListView |
+| `Dropdown::popup_list` | `() -> ListView*` - the open popup's list, null while closed |
+
+Keyboard, when focused:
+
+| Widget | Keys |
+|--------|------|
+| `ListView` | Up/Down move the selection, Home/End jump to the ends, PageUp/PageDown move by a screenful (each move fires `on_select` and scrolls the row into view); Enter/Space fire `on_activate` |
+| `Dropdown` (closed) | Up/Down step the selection, Home/End jump to the ends (firing `on_select`); Space, Enter or Alt+Down open the list |
+| `Tabs` | Left/Right select the previous/next tab (wrapping), Home/End the first/last |
+| `Dropdown` (open) | Up/Down/Home/End/PageUp/PageDown move the highlight; Enter or a click commits; Escape cancels. Focus then returns to the Dropdown |
 
 ## Plot
 
@@ -87,6 +98,8 @@ histogram.
 | `set_bars` / `set_fill` / `set_markers` | `(bool)` |
 
 ## Vec2Pad
+
+Keyboard: the arrow keys nudge a focused pad by 1% of the range (Shift: 10%); Up raises y.
 
 A 2D pad with a draggable dot - light directions, UV offsets. Pictured bottom
 left of the capture below.
@@ -145,11 +158,17 @@ skips measuring entirely.
 |-----|-------|
 | `Row{label, depth, expandable, expanded, tooltip}` | `expanded` (default true) is the row's initial state, read by `set_rows`; `tooltip` is the row's hover text (default: the full label when the row is cut off) |
 | `set_rows(rows)` | replaces the rows and their expansion state; clears the selection |
-| `set_expanded(i, open)` / `expanded(i)` | programmatic; doesn't fire `on_toggle` |
-| `on_select(fn(i))` | a row was clicked |
-| `on_toggle(fn(i, open))` | an arrow click opened or closed row `i` |
+| `set_expanded(i, open, fire_callback = false)` / `expanded(i)` | fires `on_toggle` only when asked and the state changes |
+| `on_select(fn(i))` | a row was selected (click or keys) |
+| `on_toggle(fn(i, open))` | an arrow click or Left/Right key opened or closed row `i` |
+| `on_activate(fn(i))` | double-click, or Enter/Space on the selection |
 | `set_natural_width(w)` | fixed natural width (logical px); 0 = widest visible row |
 | `visible_count()` / `row_rect(i)` | rows not under a collapsed parent; a row's rect for `scroll_to` |
+
+Keyboard, when focused: Up/Down move through the visible rows, Home/End and
+PageUp/PageDown jump. Right opens a closed row, or steps into an open one's
+first child. Left closes an open row, or steps to the parent. Moves scroll the
+row into view.
 
 ## Table
 
@@ -180,6 +199,15 @@ clipping. `set_columns` takes `(title, width, right_align?)` specs.
                     ["Bunny", "69k", "2"]])
     table.set_selected(1)
     ```
+
+| API | Notes |
+|-----|-------|
+| `on_select(fn(i))` | a row was selected (click or keys) |
+| `on_activate(fn(i))` | double-click, or Enter/Space on the selection |
+| `row_rect(i)` | a row's absolute rect, e.g. for `ScrollArea::scroll_to` |
+
+Keyboard, when focused: Up/Down, Home/End and PageUp/PageDown move the row
+selection and scroll it into view.
 
 ## PropertyGrid
 

@@ -156,6 +156,25 @@ public:
             if (!bounds.contains(e.pos)) return false;
             scroll_y_ = std::clamp(scroll_y_ - e.scroll.y * 40.f, 0.f, max_scroll_);
             return true;
+        case T::KeyPress: {
+            // Keys a widget inside left unconsumed (or, with nothing
+            // focused, keys over the area): Up/Down a line, PageUp/PageDown
+            // a viewport, Home/End the ends. Chords and other keys bubble on.
+            if (max_scroll_ <= 0 || e.mods & (ModCtrl | ModSuper | ModAlt)) return false;
+            const float line = 40.f, page = std::fmax(bounds.h - line, line);
+            float to;
+            switch (e.key) {
+            case Key::Up:       to = scroll_y_ - line; break;
+            case Key::Down:     to = scroll_y_ + line; break;
+            case Key::PageUp:   to = scroll_y_ - page; break;
+            case Key::PageDown: to = scroll_y_ + page; break;
+            case Key::Home:     to = 0; break;
+            case Key::End:      to = max_scroll_; break;
+            default:            return false;
+            }
+            scroll_y_ = std::clamp(to, 0.f, max_scroll_);
+            return true;
+        }
         default:
             return false;
         }
@@ -178,6 +197,10 @@ private:
 
 // ---------------------------------------------------------------------------
 // ListView - vertical list of string rows with selection.
+//
+// Keyboard (when focused): Up/Down move the selection, Home/End jump to the
+// ends, PageUp/PageDown move by a viewport of rows; each move fires
+// on_select and scrolls the row into view. Enter or Space fires on_activate.
 // ---------------------------------------------------------------------------
 class ListView : public Widget {
 public:
@@ -188,14 +211,23 @@ public:
         valid_ = false;
         return *this;
     }
-    ListView& set_selected(long index) {
+    ListView& set_selected(long index, bool fire_callback = false) {
+        const bool changed = index != selected_;
         selected_ = index;
+        if (fire_callback && changed && index >= 0 && size_t(index) < items_.size() && on_select_)
+            on_select_(size_t(index));
         return *this;
     }
     long selected() const { return selected_; }
     ListView& on_select(std::function<void(size_t)> f) { on_select_ = std::move(f); return *this; }
-    // Double-click on an item (after its on_select for the first click).
+    // Double-click on an item (after its on_select for the first click), or
+    // Enter / Space on the selection.
     ListView& on_activate(std::function<void(size_t)> f) { on_activate_ = std::move(f); return *this; }
+    // A single click activates too (after on_select) - pick lists such as
+    // Dropdown's, where arrow keys browse and a click or Enter commits.
+    ListView& set_single_click_activate(bool on) { single_click_activate_ = on; return *this; }
+
+    bool focusable() const override { return true; }
 
     // Absolute rect of item `index` in the current layout (empty if out of
     // range) - e.g. ScrollArea::scroll_to(list.row_rect(i)).
@@ -218,6 +250,7 @@ public:
         o.overflow = TextOverflow::Ellipsis; // long items stay inside the list
         // Only the rows inside the visible rect (fixed height: a division).
         float rh = row_height(), n = float(items_.size());
+        page_rows_ = std::max(1L, long(bounds.intersect(env.visible_rect).h / rh));
         size_t first = size_t(std::clamp(std::floor((env.visible_rect.y - bounds.y) / rh), 0.f, n));
         size_t last = size_t(std::clamp(std::ceil((env.visible_rect.bottom() - bounds.y) / rh), 0.f, n));
         for (size_t i = first; i < last; ++i) {
@@ -246,11 +279,20 @@ public:
             if (idx >= 0) {
                 selected_ = idx;
                 if (on_select_) on_select_(size_t(idx));
-                if (e.clicks == 2 && on_activate_) on_activate_(size_t(idx));
+                if ((e.clicks == 2 || single_click_activate_) && on_activate_)
+                    on_activate_(size_t(idx));
             }
             return true;
         }
+        if (e.type == Event::Type::KeyPress && focused && enabled && !items_.empty())
+            return on_key(e);
         return false;
+    }
+
+    // The ring sits just inside the part of the list on screen, so a list
+    // taller than its ScrollArea still shows all four sides.
+    void paint_focus_ring(const PaintEnv& env) const override {
+        paint_inner_focus_ring(env, bounds);
     }
 
     const char* widget_type() const override { return "ListView"; }
@@ -269,6 +311,29 @@ public:
     void theme_changed() override { valid_ = false; } // scale/font may have changed
 
 private:
+    bool on_key(const Event& e) {
+        long to = list_key_target(e.key, selected_, long(items_.size()), page_rows_);
+        if (to >= 0) return move_to(to);
+        switch (e.key) {
+        case Key::Enter:
+        case Key::Space:
+            if (selected_ >= 0 && size_t(selected_) < items_.size() && on_activate_)
+                on_activate_(size_t(selected_));
+            return true;
+        default:
+            return false;
+        }
+    }
+    bool move_to(long idx) {
+        idx = std::clamp(idx, 0L, long(items_.size()) - 1);
+        if (idx != selected_) {
+            selected_ = idx;
+            if (on_select_) on_select_(size_t(idx));
+        }
+        if (ctx) ctx->reveal_rect(*this, row_rect(size_t(idx)));
+        return true; // consumed even at the ends
+    }
+
     // Row height in logical px.
     float row_height() const { return line_height_ + 10.f; }
     long row_at(float y) const {
@@ -294,6 +359,8 @@ private:
     std::vector<std::string> items_;
     long selected_ = -1;
     size_t hovered_ = size_t(-1);
+    bool single_click_activate_ = false;
+    mutable long page_rows_ = 10; // rows on screen, from the last paint
     mutable float line_height_ = 0, natural_w_ = 100, valid_scale_ = 0;
     mutable bool valid_ = false;
     std::function<void(size_t)> on_select_, on_activate_;
@@ -301,6 +368,9 @@ private:
 
 // ---------------------------------------------------------------------------
 // Tabs - header row with active underline.
+//
+// Keyboard (when focused): Left/Right select the previous/next tab
+// (wrapping), Home/End the first/last, firing on_change.
 // ---------------------------------------------------------------------------
 class Tabs : public Widget {
 public:
@@ -311,9 +381,16 @@ public:
         valid_ = false;
         return *this;
     }
-    Tabs& set_selected(size_t index) { selected_ = index; return *this; }
+    Tabs& set_selected(size_t index, bool fire_callback = false) {
+        const bool changed = index != selected_;
+        selected_ = index;
+        if (fire_callback && changed && index < labels_.size() && on_change_) on_change_(index);
+        return *this;
+    }
     size_t selected() const { return selected_; }
     Tabs& on_change(std::function<void(size_t)> f) { on_change_ = std::move(f); return *this; }
+
+    bool focusable() const override { return true; }
 
     Size measure(const Constraints& c) override {
         refresh_metrics();
@@ -360,6 +437,22 @@ public:
             if (idx != size_t(-1) && idx != selected_) {
                 selected_ = idx;
                 if (on_change_) on_change_(idx);
+            }
+            return true;
+        }
+        if (e.type == Event::Type::KeyPress && focused && enabled && !labels_.empty()) {
+            const size_t n = labels_.size();
+            size_t to;
+            switch (e.key) {
+            case Key::Right: to = (selected_ + 1) % n; break;
+            case Key::Left:  to = (selected_ + n - 1) % n; break;
+            case Key::Home:  to = 0; break;
+            case Key::End:   to = n - 1; break;
+            default:         return false;
+            }
+            if (to != selected_) {
+                selected_ = to;
+                if (on_change_) on_change_(to);
             }
             return true;
         }
@@ -412,6 +505,11 @@ private:
 
 // ---------------------------------------------------------------------------
 // Dropdown - button that opens a ListView popup.
+//
+// Keyboard (when focused): Space, Enter or Alt+Down open the list with
+// focus in it (Up/Down browse, Enter or a click commits, Escape closes and
+// focus returns to the Dropdown). While closed, Up/Down step the selection
+// and Home/End jump to the ends, firing on_select.
 // ---------------------------------------------------------------------------
 class Dropdown : public Widget {
 public:
@@ -423,13 +521,23 @@ public:
         return *this;
     }
     Dropdown& set_placeholder(std::string p) { placeholder_ = std::move(p); return *this; }
-    Dropdown& set_selected(long index) {
+    Dropdown& set_selected(long index, bool fire_callback = false) {
+        const bool changed = index != selected_;
         selected_ = index;
         label_valid_ = false;
+        if (fire_callback && changed && index >= 0 && size_t(index) < items_.size() && on_select_)
+            on_select_(size_t(index));
         return *this;
     }
     long selected() const { return selected_; }
     Dropdown& on_select(std::function<void(size_t)> f) { on_select_ = std::move(f); return *this; }
+    // The open popup's list, or null while closed.
+    ListView* popup_list() const {
+        ListView* l = *open_list_;
+        return l && ctx && l->parent && ctx->popup_open(l->parent) ? l : nullptr;
+    }
+
+    bool focusable() const override { return true; }
 
     Size measure(const Constraints& c) override {
         refresh_label();
@@ -462,9 +570,12 @@ public:
 
     bool on_event(const Event& e) override {
         if (e.type == Event::Type::MousePress && e.button == MouseLeft && enabled && bounds.contains(e.pos)) {
+            // Focus first, so closing the list hands focus back here.
+            ctx->set_focus(this);
             open_popup();
             return true;
         }
+        if (e.type == Event::Type::KeyPress && focused && enabled) return on_key(e);
         return false;
     }
 
@@ -485,8 +596,52 @@ private:
         label_valid_ = true;
     }
 
-    void open_popup() {
-        auto panel = std::make_unique<Panel>();
+    bool on_key(const Event& e) {
+        // Opened with the mouse, focus stayed here: the list takes over.
+        if (ListView* l = popup_list()) {
+            ctx->set_focus(l);
+            return l->on_event(e);
+        }
+        const long last = long(items_.size()) - 1;
+        switch (e.key) {
+        case Key::Space:
+        case Key::Enter:
+            open_popup(true);
+            return true;
+        case Key::Down:
+            if (e.mods & ModAlt) {
+                open_popup(true);
+                return true;
+            }
+            return step_to(selected_ < 0 ? 0 : selected_ + 1);
+        case Key::Up:   return step_to(selected_ < 0 ? 0 : selected_ - 1);
+        case Key::Home: return step_to(0);
+        case Key::End:  return step_to(last);
+        default:        return false;
+        }
+    }
+    bool step_to(long idx) {
+        if (items_.empty()) return true;
+        idx = std::clamp(idx, 0L, long(items_.size()) - 1);
+        if (idx != selected_) {
+            set_selected(idx);
+            if (on_select_) on_select_(size_t(idx));
+        }
+        return true;
+    }
+
+    // The popup panel clears the shared cell when it is destroyed, so the
+    // Dropdown never reaches a list that is gone.
+    struct PopupPanel : Panel {
+        std::shared_ptr<ListView*> cell;
+        ~PopupPanel() override {
+            if (cell) *cell = nullptr;
+        }
+    };
+
+    void open_popup(bool keyboard = false) {
+        auto panel = std::make_unique<PopupPanel>();
+        panel->cell = open_list_;
         panel->set_padding(4);
         panel->set_radius(ctx->theme().radius);
         panel->background_ = ctx->theme().surface;
@@ -494,11 +649,14 @@ private:
         panel->draw_border_ = true;
         auto& list = panel->add<ListView>();
         list.set_items(items_).set_selected(selected_);
-        list.on_select([this, id = std::string{}](size_t idx) {
+        // Arrow keys only move the highlight; a click or Enter commits.
+        list.set_single_click_activate(true);
+        list.on_activate([this](size_t idx) {
             set_selected(long(idx));
             if (on_select_) on_select_(idx);
             ctx->close_popups();
         });
+        *open_list_ = &list;
         // Longest item decides popup width.
         float inv = 1.f / ui_scale();
         float w = 0;
@@ -506,6 +664,7 @@ private:
             w = std::fmax(w, ctx->font().measure_width(it, ctx->theme().s(ctx->theme().base_font_px)) * inv + 40.f);
         ctx->push_popup(std::move(panel), {bounds.x, bounds.bottom() + 2});
         (void)w; // width derives from ListView natural size (see Context::push_popup)
+        if (keyboard) ctx->set_focus(&list);
     }
 
     std::vector<std::string> items_;
@@ -515,6 +674,7 @@ private:
     mutable text::TextLayout label_;
     mutable float label_w_ = 0, cached_line_height_ = 0;
     std::function<void(size_t)> on_select_;
+    std::shared_ptr<ListView*> open_list_ = std::make_shared<ListView*>(nullptr);
 };
 
 } // namespace slikui
