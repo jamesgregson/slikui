@@ -732,7 +732,7 @@ static void build_ui(Context& ctx, UI& ui) {
 
     // ----- shared actions -------------------------------------------------
     ui.open_about = [&ctx, &demo] {
-        auto box = std::make_unique<MessageBox>(
+        auto box = std::make_unique<slikui::MessageBox>( // qualified: <windows.h> macro
             "About", "slikui showcase - every widget, live.\n"
                      "C++ build; python/examples/showcase.py is the twin.");
         box->add_button("Nice", [] {});

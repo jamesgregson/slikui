@@ -2559,11 +2559,14 @@ NB_MODULE(_slikui, m) {
                      [](Dialog& d) -> IconButton& { return d.close_button(); },
                      nb::rv_policy::reference);
 
-    auto messagebox = nb::class_<MessageBox, Dialog>(m, "MessageBox");
+    // Qualified: after <windows.h> (native_file_dialog.hpp) MessageBox is a
+    // macro, and a bare MessageBoxA would be ambiguous with the Win32
+    // function. slikui::MessageBoxA is an alias of the class (shells.hpp).
+    auto messagebox = nb::class_<slikui::MessageBox, Dialog>(m, "MessageBox");
     messagebox.def(nb::init<std::string, std::string, std::string>(),
                    nb::arg("title"), nb::arg("message"), nb::arg("id") = "")
         .def("add_button",
-             [](MessageBox& mb, std::string label, std::function<void()> action) -> Button& {
+             [](slikui::MessageBox& mb, std::string label, std::function<void()> action) -> Button& {
                  return mb.add_button(std::move(label), std::move(action));
              },
              nb::arg("label"), nb::arg("action"), nb::rv_policy::reference,

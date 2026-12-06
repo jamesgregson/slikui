@@ -16160,11 +16160,12 @@ private:
     void refresh_metrics() const {
         if (metrics_valid_ || !ctx) return;
         const Theme& t = ctx->theme();
-        float base = t.s(t.base_font_px), small = t.s(t.small_font_px);
+        // Not `small`: <rpcndr.h> (pulled in with <windows.h>) defines it.
+        float base = t.s(t.base_font_px), small_px = t.s(t.small_font_px);
         head_lays_.clear();
         grid_w_ = 0;
         for (const auto& col : cols_) {
-            head_lays_.push_back(ctx->font().layout(col.title, small));
+            head_lays_.push_back(ctx->font().layout(col.title, small_px));
             grid_w_ += col.width > 0 ? col.width : 90.f;
         }
         cell_lays_.assign(rows_.size(), {});
@@ -26976,7 +26977,14 @@ private:
 
 // ---------------------------------------------------------------------------
 // MessageBox - a Dialog with a message and an action-button row.
+//
+// <windows.h> defines MessageBox as a macro (MessageBoxA / MessageBoxW). The
+// class is declared with that macro switched off, and on Windows the A / W
+// names are aliases of it, so slikui::MessageBox works whether <windows.h>
+// came before slikui, after it, or not at all.
 // ---------------------------------------------------------------------------
+#pragma push_macro("MessageBox")
+#undef MessageBox
 class MessageBox : public Dialog {
 public:
     MessageBox(std::string title, std::string message, std::string widget_id = {})
@@ -27002,6 +27010,11 @@ public:
 private:
     Row* buttons_ = nullptr;
 };
+#ifdef _WIN32
+using MessageBoxA = MessageBox; // what slikui::MessageBox reads as under
+using MessageBoxW = MessageBox; // <windows.h>'s macro
+#endif
+#pragma pop_macro("MessageBox")
 
 // ---------------------------------------------------------------------------
 // GroupBox - titled panel section.

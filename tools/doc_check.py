@@ -36,6 +36,8 @@ INTERNAL_CPP = {
     "VecNEdit": "base of the Vec2Edit/Vec3Edit/Vec4Edit aliases",
     "TooltipLabel": "internal tooltip widget",
     "TooltipBox": "internal tooltip widget",
+    "MessageBoxA": "Windows-only alias of MessageBox (<windows.h> macro)",
+    "MessageBoxW": "Windows-only alias of MessageBox (<windows.h> macro)",
 }
 
 # Namespace-level names the docs may reference beyond widget classes.

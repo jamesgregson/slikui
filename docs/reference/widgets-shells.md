@@ -43,6 +43,11 @@ app and traps presses outside it. Escape or the X button closes.
 | `on_close` | `(std::function<void()>)` - once per close, however it closes (X, Escape, `close_dialog`), after the closing event |
 | `add_button` | MessageBox - `(label, fn)` |
 
+On Windows, `<windows.h>` defines `MessageBox` as a macro, and slikui
+includes it for the system file chooser. Write `slikui::MessageBox`: it
+works whichever header comes first. A bare `MessageBox` under
+`using namespace slikui;` is ambiguous with the Win32 function there.
+
 ## Toast
 
 Auto-dismissing corner notices: `ctx.push_toast(std::make_unique<Toast>("Saved"), 3.0)`

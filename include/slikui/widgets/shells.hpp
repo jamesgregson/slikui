@@ -147,7 +147,14 @@ private:
 
 // ---------------------------------------------------------------------------
 // MessageBox - a Dialog with a message and an action-button row.
+//
+// <windows.h> defines MessageBox as a macro (MessageBoxA / MessageBoxW). The
+// class is declared with that macro switched off, and on Windows the A / W
+// names are aliases of it, so slikui::MessageBox works whether <windows.h>
+// came before slikui, after it, or not at all.
 // ---------------------------------------------------------------------------
+#pragma push_macro("MessageBox")
+#undef MessageBox
 class MessageBox : public Dialog {
 public:
     MessageBox(std::string title, std::string message, std::string widget_id = {})
@@ -173,6 +180,11 @@ public:
 private:
     Row* buttons_ = nullptr;
 };
+#ifdef _WIN32
+using MessageBoxA = MessageBox; // what slikui::MessageBox reads as under
+using MessageBoxW = MessageBox; // <windows.h>'s macro
+#endif
+#pragma pop_macro("MessageBox")
 
 // ---------------------------------------------------------------------------
 // GroupBox - titled panel section.

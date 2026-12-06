@@ -104,6 +104,14 @@
 
 ### Fixed
 
+- **Windows builds with `<windows.h>`.** The native file chooser includes
+  it, and its `MessageBox` macro turned later uses of `slikui::MessageBox`
+  into the Win32 function `MessageBoxA`, so the Python module did not
+  compile on Windows. `MessageBox` is now declared with the macro switched
+  off, with `MessageBoxA` / `MessageBoxW` aliases on Windows, so
+  `slikui::MessageBox` works whichever header comes first. A local variable
+  named `small` (a `<rpcndr.h>` macro) was renamed. The `dist` CI build now
+  includes `<windows.h>` both before and after slikui.
 - **`Dropdown` lists scroll.** A popup with many items ran off the window
   and the rows past the edge could not be reached. The list now shows up to
   12 rows (`Dropdown::set_max_visible_items`) and scrolls past that, or

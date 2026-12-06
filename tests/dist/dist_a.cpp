@@ -22,3 +22,9 @@ static_assert(slikui::native::has_file_dialog_host(), "no native file chooser on
 void wire(slikui::Context& ctx, GLFWwindow* window) {
     slikui::glfw::attach_services(ctx, window);
 }
+
+// <windows.h> came AFTER slikui here (through the native chooser): its
+// MessageBox macro must not break slikui::MessageBox.
+std::unique_ptr<slikui::Dialog> make_message_box() {
+    return std::make_unique<slikui::MessageBox>("dist", "a");
+}
