@@ -73,6 +73,21 @@ bottom-right corner, newest lowest.
 | `add_shortcut(Key, mods, fn)` | global accelerator; fires before widget dispatch, modifier required |
 | `clear_shortcuts()` | |
 
+## File drops
+
+Files dragged in from the desktop
+([guide](../guide/input-events.md#files-dropped-from-the-desktop)). The
+window backends call these; a host of your own does too.
+
+| API | Notes |
+|-----|-------|
+| `drop_files(pos, paths) -> bool` | files dropped at `pos`: the nearest widget whose `on_drop_files` patterns match takes them, else `on_files_dropped`. True when one did |
+| `drag_files_over(pos)` / `drag_files_end()` | the drag is at `pos` / left or was cancelled (hosts that report the drag: SDL3) |
+| `handle(const FileDropEvent&)` | applies a backend's queued drag/drop (`Over`, `Drop`, `End`) |
+| `file_drag_active()` / `file_drag_target()` | a drag is reported / the widget it would go to (or null) |
+| `on_files_dropped(fn)` | `void(std::vector<std::string> paths, Vec2 pos)` - drops no widget took |
+| `set_drop_highlight(bool)` / `drop_highlight()` | the accent outline over the drag target (default on) |
+
 ## Theme, font, clipboard, cursor
 
 | API | Notes |

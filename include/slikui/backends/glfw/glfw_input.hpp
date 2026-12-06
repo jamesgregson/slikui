@@ -16,7 +16,11 @@
 //      slikui::glfw::GlfwInput input(window);      // after your own callbacks
 //      ...
 //      glfwPollEvents();
-//      input.dispatch(ctx);                          // or input.events()
+//      input.dispatch(ctx);                  // or input.events() + drops()
+//
+// Files dropped from the desktop arrive as FileDropEvents (drop_event; in
+// GlfwInput, drops()), at the cursor. GLFW reports no drag before the drop,
+// so nothing is highlighted while dragging.
 //
 // 3. GlfwWindow (glfw_window.hpp): creates the window and owns a GlfwInput.
 //
@@ -259,6 +263,18 @@ inline Event char_event(unsigned int codepoint) {
     return e;
 }
 
+// Files dropped on the window (glfwSetDropCallback), at the cursor: GLFW
+// moves it to the drop point first.
+inline FileDropEvent drop_event(GLFWwindow* w, int count, const char** paths) {
+    FileDropEvent d;
+    double x = 0, y = 0;
+    glfwGetCursorPos(w, &x, &y);
+    d.pos = {float(x), float(y)};
+    for (int i = 0; i < count; ++i)
+        if (paths && paths[i]) d.paths.emplace_back(paths[i]);
+    return d;
+}
+
 // Framebuffer size in PIXELS (glfwSetFramebufferSizeCallback).
 inline Event framebuffer_size_event(int width, int height) {
     Event e{};
@@ -360,6 +376,7 @@ public:
         prev_.scroll = glfwSetScrollCallback(window_, &on_scroll);
         prev_.key = glfwSetKeyCallback(window_, &on_key);
         prev_.chr = glfwSetCharCallback(window_, &on_char);
+        prev_.drop = glfwSetDropCallback(window_, &on_drop);
     }
 
     // Restores the callbacks that were installed before this GlfwInput.
@@ -372,6 +389,7 @@ public:
             glfwSetScrollCallback(window_, prev_.scroll);
             glfwSetKeyCallback(window_, prev_.key);
             glfwSetCharCallback(window_, prev_.chr);
+            glfwSetDropCallback(window_, prev_.drop);
         }
         auto& r = registry();
         r.erase(std::remove(r.begin(), r.end(), this), r.end());
@@ -380,17 +398,23 @@ public:
     GlfwInput(const GlfwInput&) = delete;
     GlfwInput& operator=(const GlfwInput&) = delete;
 
-    // Hand every queued event to `ctx` (call after glfwPollEvents).
+    // Hand every queued event to `ctx` (call after glfwPollEvents), then
+    // the queued file drops.
     void dispatch(Context& ctx) {
         // Swap first: a handler may pump events (modal loops) re-entrantly.
         std::vector<Event> batch;
+        std::vector<FileDropEvent> drops;
         batch.swap(events_);
+        drops.swap(drops_);
         for (const auto& e : batch) ctx.handle(e);
+        for (const auto& d : drops) ctx.handle(d);
     }
 
     // Queued events, for hosts that route them themselves (e.g. send mouse
     // events to the scene unless the UI is under the cursor). Clear it after.
     std::vector<Event>& events() { return events_; }
+    // Queued file drops (ctx.handle(drop) each), likewise. Clear it after.
+    std::vector<FileDropEvent>& drops() { return drops_; }
 
     GLFWwindow* window() const { return window_; }
 
@@ -407,6 +431,7 @@ private:
         GLFWscrollfun scroll = nullptr;
         GLFWkeyfun key = nullptr;
         GLFWcharfun chr = nullptr;
+        GLFWdropfun drop = nullptr;
     };
 
     // window -> GlfwInput, without claiming the window user pointer.
@@ -462,11 +487,18 @@ private:
         if (in->prev_.chr) in->prev_.chr(w, cp);
         in->events_.push_back(char_event(cp));
     }
+    static void on_drop(GLFWwindow* w, int count, const char** paths) {
+        GlfwInput* in = of(w);
+        if (!in) return;
+        if (in->prev_.drop) in->prev_.drop(w, count, paths);
+        in->drops_.push_back(drop_event(w, count, paths));
+    }
 
     GLFWwindow* window_;
     Prev prev_;
     Vec2 last_mouse_{};
     std::vector<Event> events_;
+    std::vector<FileDropEvent> drops_;
 };
 
 } // namespace slikui::glfw

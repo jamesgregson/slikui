@@ -69,6 +69,14 @@ std::string fmt_float(float v) {
     return buf;
 }
 
+// A position from Python: a Vec2 or an (x, y) pair.
+using PosArg = std::variant<Vec2, std::pair<float, float>>;
+Vec2 as_pos(const PosArg& p) {
+    if (const Vec2* v = std::get_if<Vec2>(&p)) return *v;
+    const auto& xy = std::get<std::pair<float, float>>(p);
+    return {xy.first, xy.second};
+}
+
 // Bind one C++ setter `W& W::f(V)` under `name`, returning the same wrapper.
 template <typename W, typename... Bs, typename V>
 void def_setter(nb::class_<W, Bs...>& cls, const char* name, W& (W::*f)(V)) {
@@ -405,6 +413,11 @@ void bind_add(nb::class_<Host, Bs...>& cls) {
         .def("add_dropdown",
              [](Host& h) -> Dropdown& { return h.template add<Dropdown>(); },
              nb::rv_policy::reference)
+        .def("add_dropzone",
+             [](Host& h, std::string title) -> DropZone& {
+                 return h.template add<DropZone>(std::move(title));
+             },
+             nb::arg("title") = "Drop files here", nb::rv_policy::reference)
         .def("add_image",
              [](Host& h, std::string name) -> Image& {
                  return h.template add<Image>(std::move(name));
@@ -529,6 +542,7 @@ struct PyWidgetT : Base, PyOwned {
 
     bool focusable() const override { NB_OVERRIDE(focusable); }
     bool draws_own_focus() const override { NB_OVERRIDE(draws_own_focus); }
+    bool paints_drop_highlight() const override { NB_OVERRIDE(paints_drop_highlight); }
 
     // widget_type() returns const char* - NB_OVERRIDE would hand back a
     // dangling pointer (nanobind materializes a temporary for the str ->
@@ -957,6 +971,34 @@ NB_MODULE(_slikui, m) {
             if (e.mods) out += " mods=" + std::to_string(e.mods);
             return out + ")";
         });
+
+    auto file_drop = nb::class_<FileDropEvent>(m, "FileDropEvent",
+        "A file drag or drop as a host reports it; Context.handle(drop) "
+        "applies it. GlfwInput / SdlInput queue these among their events.");
+    nb::enum_<FileDropEvent::Kind>(file_drop, "Kind")
+        .value("Over", FileDropEvent::Kind::Over, "Files are being dragged at pos (SDL3).")
+        .value("Drop", FileDropEvent::Kind::Drop, "paths were dropped at pos.")
+        .value("End", FileDropEvent::Kind::End, "The drag left the window or was cancelled.");
+    file_drop
+        .def("__init__",
+             [](FileDropEvent* d, FileDropEvent::Kind kind, PosArg pos,
+                std::vector<std::string> paths) {
+                 new (d) FileDropEvent{kind, as_pos(pos), std::move(paths)};
+             },
+             nb::arg("kind") = FileDropEvent::Kind::Drop,
+             nb::arg("pos") = PosArg{Vec2{}}, nb::arg("paths") = std::vector<std::string>{})
+        .def_rw("kind", &FileDropEvent::kind)
+        .def_rw("pos", &FileDropEvent::pos)
+        .def_rw("paths", &FileDropEvent::paths)
+        .def("__repr__", [](const FileDropEvent& d) {
+            const char* k = d.kind == FileDropEvent::Kind::Over ? "Over"
+                            : d.kind == FileDropEvent::Kind::Drop ? "Drop" : "End";
+            std::string out = std::string("FileDropEvent(") + k + " pos=(" + fmt_float(d.pos.x) +
+                              ", " + fmt_float(d.pos.y) + ")";
+            if (!d.paths.empty()) out += " paths=" + std::to_string(d.paths.size());
+            return out + ")";
+        });
+
     // Multi-click thresholds (Event.clicks): seconds on the tick clock, px.
     m.attr("Event").attr("MULTI_CLICK_TIME") = Event::kMultiClickTime;
     m.attr("Event").attr("MULTI_CLICK_SLOP") = Event::kMultiClickSlop;
@@ -1444,8 +1486,11 @@ NB_MODULE(_slikui, m) {
                  return c.find(widget_id);
              },
              nb::arg("id"), nb::rv_policy::reference)
-        .def("handle", &Context::handle, nb::arg("event"),
+        .def("handle", nb::overload_cast<const Event&>(&Context::handle), nb::arg("event"),
              nb::call_guard<nb::gil_scoped_release>())
+        .def("handle", nb::overload_cast<const FileDropEvent&>(&Context::handle),
+             nb::arg("drop"), nb::call_guard<nb::gil_scoped_release>(),
+             "Apply a host's FileDropEvent (drag over, drop, end).")
         .def("set_focus", [](Context& c, Widget* w) { c.set_focus(w); },
              nb::arg("widget").none(),
              "Move keyboard focus (None clears it); notifies both widgets.")
@@ -1541,6 +1586,34 @@ NB_MODULE(_slikui, m) {
              "parent: the native window handle to keep it over (HWND, "
              "NSWindow*), or 0. False when this platform has none. The GLFW "
              "and SDL attach_services call this.")
+        .def("drop_files",
+             [](Context& c, PosArg pos, std::vector<std::string> paths) {
+                 nb::gil_scoped_release release; // handlers take the GIL themselves
+                 return c.drop_files(as_pos(pos), std::move(paths));
+             },
+             nb::arg("pos"), nb::arg("paths"),
+             "Files dropped at pos (logical px): the nearest widget under it "
+             "whose on_drop_files patterns match takes them, else "
+             "on_files_dropped. True when one of them took the drop.")
+        .def("drag_files_over",
+             [](Context& c, PosArg pos) { c.drag_files_over(as_pos(pos)); }, nb::arg("pos"),
+             "Files are being dragged at pos (hosts that report it: SDL3); "
+             "sets file_drag_target, which is highlighted.")
+        .def("drag_files_end", &Context::drag_files_end,
+             "The drag left the window or was cancelled.")
+        .def_prop_ro("file_drag_active", &Context::file_drag_active)
+        .def_prop_ro("file_drag_target", &Context::file_drag_target, nb::rv_policy::reference,
+                     "The widget files dragged now would go to, or None.")
+        .def("on_files_dropped",
+             [](Context& c, std::function<void(std::vector<std::string>, Vec2)> fn) -> Context& {
+                 return c.on_files_dropped(std::move(fn));
+             },
+             nb::arg("fn").none(), nb::rv_policy::reference,
+             "fn(paths, pos) for files dropped where no widget takes them; "
+             "None removes it.")
+        .def_prop_rw("drop_highlight", &Context::drop_highlight,
+                     [](Context& c, bool on) { c.set_drop_highlight(on); },
+                     "Accent outline over file_drag_target (default True).")
         .def_prop_ro("host_dialog_open", &Context::host_dialog_open,
                      "True while a host file chooser is open; app input is "
                      "blocked meanwhile.")
@@ -1720,6 +1793,23 @@ NB_MODULE(_slikui, m) {
                  w.context()->set_focus(&w);
              },
              "Give this widget keyboard focus (it receives FocusGained).")
+        .def("on_drop_files",
+             [](Widget& w, std::function<void(std::vector<std::string>)> fn,
+                std::vector<std::string> patterns) -> Widget& {
+                 return w.on_drop_files(std::move(fn), std::move(patterns));
+             },
+             nb::arg("fn").none(), nb::arg("patterns") = std::vector<std::string>{},
+             nb::rv_policy::reference,
+             "fn(paths) for files dropped on this widget or inside it. "
+             "patterns: globs on the file name (['*.png']; empty: every "
+             "path) - fn gets the matching paths, and a drop with none moves "
+             "on outward. None stops taking drops.")
+        .def_prop_ro("accepts_file_drops", &Widget::accepts_file_drops)
+        .def_prop_ro("drop_patterns", &Widget::drop_patterns)
+        .def("paints_drop_highlight", [](Widget& w) { return w.paints_drop_highlight(); },
+             "Override to return True when the widget draws its own drag-over "
+             "state (check ctx.file_drag_target); the Context outline is "
+             "then skipped.")
         .def("set_cursor",
              [](Widget& w, Cursor c) -> Widget& { return w.set_cursor(c); },
              nb::arg("cursor"), nb::rv_policy::reference,
@@ -2652,6 +2742,25 @@ NB_MODULE(_slikui, m) {
         .def_prop_ro("pan", &ImageView::pan)
         .def_prop_ro("width", &ImageView::width)
         .def_prop_ro("height", &ImageView::height);
+
+    auto dropzone = nb::class_<DropZone, Widget>(m, "DropZone",
+        "A dashed box to drop files on, or click (Enter / Space) to choose "
+        "them with show_file_dialog. on_files(paths) gets at least one path.");
+    def_setter(dropzone, "set_title", &DropZone::set_title);
+    def_setter(dropzone, "set_hint", &DropZone::set_hint);
+    def_setter(dropzone, "set_patterns", &DropZone::set_patterns);
+    def_setter(dropzone, "set_multiple", &DropZone::set_multiple);
+    def_setter(dropzone, "set_mode", &DropZone::set_mode);
+    def_setter(dropzone, "set_dialog_title", &DropZone::set_dialog_title);
+    def_setter(dropzone, "on_files", &DropZone::on_files);
+    dropzone.def_prop_ro("title", &DropZone::title)
+        .def_prop_ro("hint", &DropZone::hint)
+        .def_prop_ro("patterns", &DropZone::patterns)
+        .def_prop_ro("multiple", &DropZone::multiple)
+        .def_prop_ro("mode", &DropZone::mode)
+        .def_prop_ro("drag_over", &DropZone::drag_over,
+                     "True while files are dragged over it.")
+        .def("browse", &DropZone::browse, "Open the chooser, as a click does.");
 
     auto compareview = nb::class_<CompareView, Widget>(m, "CompareView");
     compareview.def(nb::init<std::string>(), nb::arg("id") = "")

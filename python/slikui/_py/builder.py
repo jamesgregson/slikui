@@ -109,6 +109,7 @@ PROTOCOL = frozenset({
     "measure", "arrange", "paint", "paint_over", "clip_rect", "attached",
     "on_event", "tick", "theme_changed", "stretch_cross", "expands_main",
     "mouse_transparent", "focusable", "widget_type", "tooltip_at",
+    "draws_own_focus", "paints_drop_highlight",
 })
 OVERRIDABLE = ("Widget", "Panel", "Column", "Row")
 

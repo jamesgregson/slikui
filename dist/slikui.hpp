@@ -9936,6 +9936,126 @@ inline void paint_text(const PaintEnv& env, const text::TextLayout& lay, Vec2 to
 //   on_event(Event)      -> return true if consumed (children see it first)
 //   tick(Time)           -> advance animation state
 
+// ============================================================================
+// slikui/core/file_dialog.hpp
+// ============================================================================
+// slikui/core/file_dialog.hpp - file chooser request types.
+//
+// Apps ask for a file with slikui::show_file_dialog (widgets/shells.hpp).
+// The request goes to the host's native chooser when one is installed
+// (Context::set_file_dialog_host - the SDL3 and GLFW backends do this in
+// attach_services), and to the in-UI FileBrowser otherwise:
+//
+//   slikui::show_file_dialog(ctx,
+//       {.mode = slikui::FileDialogMode::Open,
+//        .filters = {{"Images", {"*.png", "*.jpg"}}}},
+//       [](std::vector<std::string> paths) { /* empty: cancelled */ });
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace slikui {
+
+enum class FileDialogMode : std::uint8_t { Open, Save, Folder };
+
+// A named group of glob patterns, e.g. {"Images", {"*.png", "*.jpg"}}.
+// Patterns use `*` and `?` and match case-insensitively. Native choosers
+// mostly filter by extension: a pattern that is not "*.ext" (or "*") may be
+// shown as "all files" there.
+struct FileFilter {
+    std::string name;
+    std::vector<std::string> patterns;
+};
+
+struct FileDialogOptions {
+    FileDialogMode mode = FileDialogMode::Open;
+    std::string title;        // empty: the chooser's default ("Open", ...)
+    std::string start_dir;    // empty: the chooser's default
+    std::string default_name; // Save: the suggested file name
+    std::vector<FileFilter> filters; // empty: every file
+    bool multiple = false;    // Open: allow picking several files
+};
+
+// The extensions a filter names, for native choosers that filter by
+// extension: "*.png" -> "png", "*.tar.gz" -> "tar.gz", and patterns such as
+// "data_*.csv" or "notes.txt" widen to "csv" / "txt". A pattern with no
+// usable extension ("*", "*.*", "Makefile", "*.?pp") makes the whole filter
+// {"*"}, every file: showing too much beats hiding what the app asked for.
+// Duplicates are dropped.
+inline std::vector<std::string> filter_extensions(const FileFilter& f) {
+    auto wild = [](const std::string& s) { return s.find_first_of("*?") != std::string::npos; };
+    std::vector<std::string> out;
+    for (const std::string& p : f.patterns) {
+        size_t dot = p.find('.');
+        if (dot == std::string::npos) return {"*"};
+        std::string ext = p.substr(dot + 1);              // "tar.gz"
+        if (wild(ext)) ext = p.substr(p.rfind('.') + 1); // "a.b*.c" -> "c"
+        if (ext.empty() || wild(ext)) return {"*"};
+        bool seen = false;
+        for (const auto& e : out) seen = seen || e == ext;
+        if (!seen) out.push_back(std::move(ext));
+    }
+    if (out.empty()) out.push_back("*");
+    return out;
+}
+
+// True when `name` matches the glob `pattern`: `*` is any run of
+// characters, `?` any one, and letters match case-insensitively (ASCII).
+inline bool glob_match(std::string_view pattern, std::string_view name) {
+    auto lower = [](char ch) { return (ch >= 'A' && ch <= 'Z') ? char(ch - 'A' + 'a') : ch; };
+    size_t p = 0, n = 0, star = std::string_view::npos, mark = 0;
+    while (n < name.size()) {
+        if (p < pattern.size() && (pattern[p] == '?' || lower(pattern[p]) == lower(name[n]))) {
+            ++p;
+            ++n;
+        } else if (p < pattern.size() && pattern[p] == '*') {
+            star = p++;
+            mark = n;
+        } else if (star != std::string_view::npos) {
+            p = star + 1;
+            n = ++mark;
+        } else {
+            return false;
+        }
+    }
+    while (p < pattern.size() && pattern[p] == '*') ++p;
+    return p == pattern.size();
+}
+
+// The last component of a path ("/a/b.png" -> "b.png", "C:\\d\\" -> "d"),
+// split at '/' and '\\'; trailing separators are ignored.
+inline std::string_view path_file_name(std::string_view path) {
+    while (path.size() > 1 && (path.back() == '/' || path.back() == '\\')) path.remove_suffix(1);
+    size_t cut = path.find_last_of("/\\");
+    if (cut == std::string_view::npos || path.size() == 1) return path; // "name", "/"
+    return path.substr(cut + 1);
+}
+
+// True when `path`'s file name matches one of `patterns` (glob_match); an
+// empty list matches every path.
+inline bool path_matches(const std::vector<std::string>& patterns, std::string_view path) {
+    if (patterns.empty()) return true;
+    std::string_view name = path_file_name(path);
+    for (const auto& p : patterns)
+        if (glob_match(p, name)) return true;
+    return false;
+}
+
+// Receives the chosen paths; empty when the user cancelled.
+using FileDialogDone = std::function<void(std::vector<std::string>)>;
+
+// A host's native chooser. Return false to decline (no chooser available),
+// and slikui falls back to its own FileBrowser. Return true to take the
+// request: then call `done` exactly once, from any thread, now or later.
+// slikui delivers the result to the app on the UI thread during
+// Context::tick, and treats a `done` destroyed uncalled as a cancel.
+using FileDialogHost = std::function<bool(const FileDialogOptions&, FileDialogDone)>;
+
+} // namespace slikui
+
 // (already included above: slikui/core/input.hpp)
 // (already included above: slikui/core/math.hpp)
 // (already included above: slikui/core/time.hpp)
@@ -9945,6 +10065,7 @@ inline void paint_text(const PaintEnv& env, const text::TextLayout& lay, Vec2 to
 // (already included above: slikui/widgets/env.hpp)
 
 #include <algorithm>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -10245,6 +10366,31 @@ public:
     Widget& set_cursor(Cursor c) { hover_cursor_ = c; return *this; }
     Cursor cursor() const { return hover_cursor_; }
 
+    // --- file drops ---
+    //
+    // Files dragged from the desktop (Explorer, Finder, ...) and dropped on
+    // this widget or anything inside it. The nearest ancestor with a handler
+    // whose `patterns` match at least one path takes the drop and gets the
+    // matching paths; when none match, the search continues outward, then
+    // ends at Context::on_files_dropped. Patterns are globs on the file name
+    // ("*.png"; `*`, `?`, case-insensitive); empty accepts every path,
+    // folders included. Pass an empty function to stop taking drops.
+    //
+    // While files are dragged over the window (hosts that report it: SDL3),
+    // the widget that would take them is Context::file_drag_target() and
+    // gets an accent outline (Context::set_drop_highlight).
+    Widget& on_drop_files(std::function<void(std::vector<std::string>)> f,
+                          std::vector<std::string> patterns = {}) {
+        drop_fn_ = std::move(f);
+        drop_patterns_ = std::move(patterns);
+        return *this;
+    }
+    bool accepts_file_drops() const { return bool(drop_fn_); }
+    const std::vector<std::string>& drop_patterns() const { return drop_patterns_; }
+    // True for widgets that draw their own drag-over state (DropZone): the
+    // Context then skips its outline.
+    virtual bool paints_drop_highlight() const { return false; }
+
     // --- texture ownership (Image and friends) ---
 
     // Widgets that own GPU-side textures (fonts, images) report pending
@@ -10279,6 +10425,8 @@ protected:
     std::string tooltip_;       // hover-delay tooltip text
     Widget* context_menu_ = nullptr;  // right-click target (borrowed, see above)
     Cursor hover_cursor_ = Cursor::Arrow; // requested while hovered
+    std::function<void(std::vector<std::string>)> drop_fn_; // on_drop_files
+    std::vector<std::string> drop_patterns_;
     bool expand_ = false;       // set_expand: share leftover main-axis space
 
     friend class Context;
@@ -10351,83 +10499,7 @@ inline void paint_inner_focus_ring(const PaintEnv& env, Rect r) {
 //     ctx.render();          // paint -> sink
 //   }
 
-// ============================================================================
-// slikui/core/file_dialog.hpp
-// ============================================================================
-// slikui/core/file_dialog.hpp - file chooser request types.
-//
-// Apps ask for a file with slikui::show_file_dialog (widgets/shells.hpp).
-// The request goes to the host's native chooser when one is installed
-// (Context::set_file_dialog_host - the SDL3 and GLFW backends do this in
-// attach_services), and to the in-UI FileBrowser otherwise:
-//
-//   slikui::show_file_dialog(ctx,
-//       {.mode = slikui::FileDialogMode::Open,
-//        .filters = {{"Images", {"*.png", "*.jpg"}}}},
-//       [](std::vector<std::string> paths) { /* empty: cancelled */ });
-
-#include <cstdint>
-#include <functional>
-#include <string>
-#include <vector>
-
-namespace slikui {
-
-enum class FileDialogMode : std::uint8_t { Open, Save, Folder };
-
-// A named group of glob patterns, e.g. {"Images", {"*.png", "*.jpg"}}.
-// Patterns use `*` and `?` and match case-insensitively. Native choosers
-// mostly filter by extension: a pattern that is not "*.ext" (or "*") may be
-// shown as "all files" there.
-struct FileFilter {
-    std::string name;
-    std::vector<std::string> patterns;
-};
-
-struct FileDialogOptions {
-    FileDialogMode mode = FileDialogMode::Open;
-    std::string title;        // empty: the chooser's default ("Open", ...)
-    std::string start_dir;    // empty: the chooser's default
-    std::string default_name; // Save: the suggested file name
-    std::vector<FileFilter> filters; // empty: every file
-    bool multiple = false;    // Open: allow picking several files
-};
-
-// The extensions a filter names, for native choosers that filter by
-// extension: "*.png" -> "png", "*.tar.gz" -> "tar.gz", and patterns such as
-// "data_*.csv" or "notes.txt" widen to "csv" / "txt". A pattern with no
-// usable extension ("*", "*.*", "Makefile", "*.?pp") makes the whole filter
-// {"*"}, every file: showing too much beats hiding what the app asked for.
-// Duplicates are dropped.
-inline std::vector<std::string> filter_extensions(const FileFilter& f) {
-    auto wild = [](const std::string& s) { return s.find_first_of("*?") != std::string::npos; };
-    std::vector<std::string> out;
-    for (const std::string& p : f.patterns) {
-        size_t dot = p.find('.');
-        if (dot == std::string::npos) return {"*"};
-        std::string ext = p.substr(dot + 1);              // "tar.gz"
-        if (wild(ext)) ext = p.substr(p.rfind('.') + 1); // "a.b*.c" -> "c"
-        if (ext.empty() || wild(ext)) return {"*"};
-        bool seen = false;
-        for (const auto& e : out) seen = seen || e == ext;
-        if (!seen) out.push_back(std::move(ext));
-    }
-    if (out.empty()) out.push_back("*");
-    return out;
-}
-
-// Receives the chosen paths; empty when the user cancelled.
-using FileDialogDone = std::function<void(std::vector<std::string>)>;
-
-// A host's native chooser. Return false to decline (no chooser available),
-// and slikui falls back to its own FileBrowser. Return true to take the
-// request: then call `done` exactly once, from any thread, now or later.
-// slikui delivers the result to the app on the UI thread during
-// Context::tick, and treats a `done` destroyed uncalled as a cancel.
-using FileDialogHost = std::function<bool(const FileDialogOptions&, FileDialogDone)>;
-
-} // namespace slikui
-
+// (already included above: slikui/core/file_dialog.hpp)
 // (already included above: slikui/layout/layout.hpp)
 // (already included above: slikui/render/sink.hpp)
 // (already included above: slikui/style/theme.hpp)
@@ -10456,6 +10528,20 @@ class Dialog; // widgets/shells.hpp - floating shell layer (see open_dialog)
 // preferred side would leave the frame, the popup flips to the opposite side
 // and is then clamped fully inside the frame.
 enum class PopupDir : std::uint8_t { Below, Above, Right, Left };
+
+// A file drag or drop as a host reports it (GlfwInput, SdlInput queue these
+// beside their Events). Context::handle(drop) applies it: Over ->
+// drag_files_over, Drop -> drop_files, End -> drag_files_end.
+struct FileDropEvent {
+    enum class Kind : std::uint8_t {
+        Over, // files are being dragged at pos (SDL3 only)
+        Drop, // paths were dropped at pos
+        End,  // the drag left the window or was cancelled
+    };
+    Kind kind = Kind::Drop;
+    Vec2 pos = Vec2::zero();        // logical px, like mouse events
+    std::vector<std::string> paths; // Drop: UTF-8 paths
+};
 
 // Pushes a tooltip popup showing `text` at `pos`; returns it. Defined after
 // Context (needs the complete type); declared here so Context can call it.
@@ -10587,6 +10673,52 @@ public:
         if (clipboard_sink_) clipboard_sink_(std::move(text));
     }
 
+    // --- file drops (host-provided) ---
+    //
+    // Files dragged in from the desktop. The host reports them: GlfwInput and
+    // SdlInput do (and GlfwWindow / SdlWindow through them). drop_files hands
+    // the paths to the nearest widget under `pos` that takes them
+    // (Widget::on_drop_files, filtered by its patterns), else to
+    // on_files_dropped, and returns true when one of them took the drop.
+    // A drop closes open popups unless it lands on one. While a modal dialog
+    // is open only drops on it (or a popup) count, and while a host file
+    // chooser is open none do. `pos` is in logical px, like mouse events.
+    bool drop_files(Vec2 pos, std::vector<std::string> paths);
+    // Optional, for hosts that report the drag before the drop (SDL3): files
+    // are being dragged at `pos`. Sets file_drag_target(), which is
+    // highlighted. File names are not known yet, so every widget with a drop
+    // handler counts, whatever its patterns.
+    void drag_files_over(Vec2 pos);
+    // Applies a host's FileDropEvent (see above).
+    void handle(const FileDropEvent& d) {
+        switch (d.kind) {
+        case FileDropEvent::Kind::Over: drag_files_over(d.pos); break;
+        case FileDropEvent::Kind::Drop: drop_files(d.pos, d.paths); break;
+        case FileDropEvent::Kind::End: drag_files_end(); break;
+        }
+    }
+    // The drag left the window or was cancelled (drop_files ends it too).
+    void drag_files_end() {
+        file_drag_active_ = false;
+        drag_target_ = nullptr;
+    }
+    bool file_drag_active() const { return file_drag_active_; }
+    // The widget files dragged now would go to; null when none would (or
+    // no drag is reported).
+    Widget* file_drag_target() const { return drag_target_; }
+    // Files dropped where no widget takes them, with the drop position.
+    Context& on_files_dropped(std::function<void(std::vector<std::string>, Vec2)> f) {
+        files_dropped_ = std::move(f);
+        return *this;
+    }
+    // The accent outline over file_drag_target() (default on). Widgets that
+    // paint their own (Widget::paints_drop_highlight) never get it.
+    Context& set_drop_highlight(bool on) {
+        drop_highlight_ = on;
+        return *this;
+    }
+    bool drop_highlight() const { return drop_highlight_; }
+
     // --- posted work ---
     //
     // Runs `f` on the UI thread at the start of the next tick(), outside
@@ -10704,6 +10836,8 @@ public:
         dialogs_.clear(); // dialog entries (owned dialogs move to closing_)
         host_dialog_done_.clear(); // app callbacks of open host choosers
         host_dialogs_open_ = 0;
+        files_dropped_ = nullptr; // may hold Python callables
+        drag_files_end();
         {
             std::lock_guard<std::mutex> lock(posted_->mutex);
             posted_->items.clear(); // posted closures may hold callbacks
@@ -10842,12 +10976,22 @@ public:
         const PaintEnv env{list, theme_, fonts_.body(), &fonts_, {0, 0, frame_.x, frame_.y}};
         if (clear) list.rect({0, 0, frame_.x, frame_.y}, theme_.background);
         // Layers, bottom to top: tree, toasts, modal dim, dialogs, popups.
-        if (root_) root_->paint_tree(env);
+        // A file-drag outline goes on top of its target's layer.
+        if (root_) {
+            root_->paint_tree(env);
+            paint_drop_highlight(env, root_.get());
+        }
         for (auto& ts : toasts_) ts.widget->paint_tree(env);
         if (topmost_modal()) // dim everything under dialogs
             list.rect({0, 0, frame_.x, frame_.y}, Color::black().faded(.45f));
-        for (auto& d : dialogs_) d.widget->paint_tree(env);
-        for (auto& p : popups_) p.widget->paint_tree(env);
+        for (auto& d : dialogs_) {
+            d.widget->paint_tree(env);
+            paint_drop_highlight(env, d.widget);
+        }
+        for (auto& p : popups_) {
+            p.widget->paint_tree(env);
+            paint_drop_highlight(env, p.widget);
+        }
         // After painting: widgets that lay out text in paint() (Slider's
         // value) rasterize new glyphs into the atlas there, and the sink
         // must see them this frame, not the next.
@@ -11275,6 +11419,7 @@ private:
             if (n.widget == w) n.widget = nullptr;
         if (menu_bar_ == w) menu_bar_ = nullptr;
         if (menu_return_ == w) menu_return_ = nullptr;
+        if (drag_target_ == w) drag_target_ = nullptr;
         // A popup anchored to it stays where it is, unanchored.
         for (auto& p : popups_) {
             if (p.anchor == w) {
@@ -11309,6 +11454,33 @@ private:
         default:
             return false;
         }
+    }
+
+    // Files at `pos` go nowhere: a host chooser is open, or a modal dialog
+    // and `pos` is outside it (popups above it still count).
+    bool drop_blocked(Vec2 pos) {
+        if (host_dialog_open()) return true;
+        Widget* modal = topmost_modal();
+        return modal && topmost_popup_containing(pos) < 0 && !inside_hit_any(*modal, pos);
+    }
+    static bool takes_drops(const Widget& w) { return w.drop_fn_ && w.enabled; }
+
+    // The accent outline over the file-drag target, when it is in `layer`
+    // (a root, dialog or popup), clipped like the target's content.
+    void paint_drop_highlight(const PaintEnv& env, const Widget* layer) const {
+        const Widget* t = drag_target_;
+        if (!t || !drop_highlight_ || t->paints_drop_highlight()) return;
+        Rect r = t->bounds;
+        const Widget* top = t;
+        for (const Widget* w = t; w; w = w->parent) {
+            if (!w->visible) return;
+            if (w != t)
+                if (std::optional<Rect> c = w->clip_rect()) r = r.intersect(*c);
+            top = w;
+        }
+        if (top != layer || r.empty()) return;
+        env.list.rect(r, theme_.accent.faded(.12f), theme_.radius);
+        env.list.hollow_rect(r.inset(1.f), theme_.accent, 2.f, theme_.radius);
     }
 
     // Topmost widget under `pos`, ignoring mouse capture.
@@ -11718,6 +11890,12 @@ private:
     std::vector<ToastEntry> toasts_;
     Theme seen_theme_; // theme as of the last tick (theme_changed detection)
 
+    // file drops: app fallback, drag-over state
+    std::function<void(std::vector<std::string>, Vec2)> files_dropped_;
+    Widget* drag_target_ = nullptr;
+    bool file_drag_active_ = false;
+    bool drop_highlight_ = true;
+
     // cursor shape host callback + last-requested shape
     std::function<void(Cursor)> cursor_host_;
     Cursor cursor_current_ = Cursor::Arrow;
@@ -11953,6 +12131,48 @@ inline void Context::handle_event(const Event& e) {
     case T::PopupClosed:
         return;
     }
+}
+
+inline bool Context::drop_files(Vec2 pos, std::vector<std::string> paths) {
+    drag_files_end();
+    if (paths.empty() || host_dialog_open()) return false;
+    bool taken = false;
+    {
+        Busy busy(*this);
+        close_tooltip();
+        if (has_popups() && topmost_popup_containing(pos) < 0) close_popups();
+        if (!drop_blocked(pos)) {
+            for (Widget* w = hit_test_uncaptured(pos); w && !taken; w = w->parent) {
+                if (!takes_drops(*w)) continue;
+                std::vector<std::string> ok;
+                for (const auto& p : paths)
+                    if (path_matches(w->drop_patterns_, p)) ok.push_back(p);
+                if (ok.empty()) continue;
+                auto fn = w->drop_fn_; // the handler may remove its widget
+                fn(std::move(ok));
+                taken = true;
+            }
+            if (!taken && files_dropped_) {
+                auto fn = files_dropped_;
+                fn(std::move(paths), pos);
+                taken = true;
+            }
+        }
+        end_menu_session_if_closed();
+    }
+    flush_closing();
+    return taken;
+}
+
+inline void Context::drag_files_over(Vec2 pos) {
+    file_drag_active_ = true;
+    drag_target_ = nullptr;
+    if (drop_blocked(pos)) return;
+    for (Widget* w = hit_test_uncaptured(pos); w; w = w->parent)
+        if (takes_drops(*w)) {
+            drag_target_ = w;
+            return;
+        }
 }
 
 inline void Context::handle_press(const Event& in) {
@@ -27269,32 +27489,10 @@ private:
         return m == Mode::Open ? "Open" : m == Mode::Save ? "Save As" : "Choose Folder";
     }
 
-    static bool glob_match(std::string_view pat, std::string_view name) {
-        auto lower = [](char ch) {
-            return (ch >= 'A' && ch <= 'Z') ? char(ch - 'A' + 'a') : ch;
-        };
-        size_t p = 0, n = 0, star = std::string_view::npos, mark = 0;
-        while (n < name.size()) {
-            if (p < pat.size() && (pat[p] == '?' || lower(pat[p]) == lower(name[n]))) {
-                ++p;
-                ++n;
-            } else if (p < pat.size() && pat[p] == '*') {
-                star = p++;
-                mark = n;
-            } else if (star != std::string_view::npos) {
-                p = star + 1;
-                n = ++mark;
-            } else {
-                return false;
-            }
-        }
-        while (p < pat.size() && pat[p] == '*') ++p;
-        return p == pat.size();
-    }
     bool passes_filter(const std::string& name) const {
         if (filters_.empty()) return true;
         for (const auto& f : filters_)
-            if (glob_match(f, name)) return true;
+            if (slikui::glob_match(f, name)) return true;
         return false;
     }
 
@@ -27803,6 +28001,241 @@ private:
     std::uint32_t tex_a_ = 0, tex_b_ = 0;
     float fraction_ = .5f;
     bool dragging_ = false;
+};
+
+// ---------------------------------------------------------------------------
+// DropZone - a dashed box to drop files on, or click to choose them.
+//
+//   panel.add<DropZone>("Drop images here")
+//       .set_patterns({"*.png", "*.jpg"})  // filters drops and the chooser
+//       .set_multiple(true)
+//       .on_files([](std::vector<std::string> paths) { load(paths); });
+//
+// A click, or Enter / Space while focused, opens show_file_dialog (the
+// system chooser when the host has one, else a FileBrowser); files dropped
+// on it arrive the same way. Either path calls on_files with at least one
+// path - a cancelled chooser or a drop nothing matched calls nothing.
+// Without set_multiple only the first file is kept. In Folder mode drops
+// keep only folders (patterns are not used). While files are dragged over
+// it (hosts that report the drag: SDL3) it lights up in the accent color.
+//
+// It takes drops through Widget::on_drop_files: calling on_drop_files on it
+// yourself replaces that.
+// ---------------------------------------------------------------------------
+class DropZone : public Widget {
+public:
+    explicit DropZone(std::string title = "Drop files here", std::string widget_id = {})
+        : Widget(std::move(widget_id)), title_(std::move(title)) {
+        set_cursor(Cursor::Hand);
+        install_drop();
+    }
+
+    DropZone& set_title(std::string t) { title_ = std::move(t); return *this; }
+    const std::string& title() const { return title_; }
+    // The second line ("or click to browse"); "" hides it.
+    DropZone& set_hint(std::string h) { hint_ = std::move(h); return *this; }
+    const std::string& hint() const { return hint_; }
+    // Globs on the file name ("*.png"): which dropped files count, and the
+    // chooser's filter. Empty (the default): every file.
+    DropZone& set_patterns(std::vector<std::string> p) {
+        patterns_ = std::move(p);
+        install_drop();
+        return *this;
+    }
+    const std::vector<std::string>& patterns() const { return patterns_; }
+    // Several files per drop or pick (default: one).
+    DropZone& set_multiple(bool on) { multiple_ = on; return *this; }
+    bool multiple() const { return multiple_; }
+    // Open (files, the default) or Folder; Save counts as Open.
+    DropZone& set_mode(FileDialogMode m) {
+        mode_ = m == FileDialogMode::Folder ? m : FileDialogMode::Open;
+        install_drop();
+        return *this;
+    }
+    FileDialogMode mode() const { return mode_; }
+    // The chooser's title; "" uses the zone's title.
+    DropZone& set_dialog_title(std::string t) { dialog_title_ = std::move(t); return *this; }
+    DropZone& on_files(std::function<void(std::vector<std::string>)> f) {
+        on_files_ = std::move(f);
+        return *this;
+    }
+
+    // Opens the chooser now, as a click does. Its answer may come after this
+    // widget is gone: it is then dropped.
+    void browse() {
+        if (!ctx || !enabled) return;
+        FileDialogOptions o;
+        o.mode = mode_;
+        o.title = dialog_title_.empty() ? title_ : dialog_title_;
+        o.multiple = multiple_ && mode_ == FileDialogMode::Open;
+        if (!patterns_.empty() && mode_ == FileDialogMode::Open)
+            o.filters.push_back({title_.empty() ? "Files" : title_, patterns_});
+        std::weak_ptr<char> alive = alive_;
+        show_file_dialog(*ctx, std::move(o), [this, alive](std::vector<std::string> paths) {
+            if (!alive.expired()) deliver(std::move(paths));
+        });
+    }
+
+    // True while files are dragged over this zone.
+    bool drag_over() const { return ctx && ctx->file_drag_target() == this; }
+
+    bool focusable() const override { return true; }
+    bool paints_drop_highlight() const override { return true; }
+
+    Size measure(const Constraints& c) override {
+        float w = 0, h = 2 * kPad + kIcon;
+        if (ctx) {
+            Size ts = ctx->text_size(title_);
+            w = ts.w;
+            h += kGap + ts.h;
+            if (!hint_.empty()) {
+                Size hs = ctx->text_size(hint_, hint_opts(ctx->theme()));
+                w = std::fmax(w, hs.w);
+                h += 2.f + hs.h;
+            }
+        }
+        return c.clamp({std::fmax(w + 2 * kPad, 160.f), h});
+    }
+
+    void paint(const PaintEnv& env) const override {
+        const Theme& t = env.theme;
+        const bool over = drag_over() && enabled;
+        const float hv = enabled ? hover_.value : 0.f;
+        Color fill = t.surface.lerp(t.surface_alt, .5f * hv);
+        if (over) fill = t.surface.lerp(t.accent, .18f);
+        env.list.rect(bounds, fill, t.radius);
+        Color edge = over ? t.accent : t.border.lerp(t.accent, .6f * hv);
+        if (!enabled) edge = t.border.faded(.6f);
+        if (over) env.list.hollow_rect(bounds.inset(1.f), edge, 2.f, t.radius);
+        else paint_dashes(env, bounds.inset(.5f), edge, t.radius);
+
+        // Icon, title and hint, centred as a block.
+        float title_h = ctx ? ctx->text_metrics().line_height : 0.f;
+        float hint_h = ctx && !hint_.empty() ? ctx->text_metrics(hint_opts(t)).line_height + 2.f : 0.f;
+        float block = kIcon + kGap + title_h + hint_h;
+        float y = bounds.center().y - block * .5f;
+        Color ink = !enabled ? t.text_dim : over ? t.accent : t.text;
+        paint_icon(env.list, mode_ == FileDialogMode::Folder ? Icon::Folder : Icon::Upload,
+                   {bounds.center().x - kIcon * .5f, y, kIcon, kIcon},
+                   over ? t.accent : t.text_dim);
+        y += kIcon + kGap;
+        TextOpts o;
+        o.color = ink;
+        o.align = TextAlign::Center;
+        o.overflow = TextOverflow::Ellipsis;
+        Rect line{bounds.x + kPad * .5f, y, std::fmax(bounds.w - kPad, 0.f), title_h};
+        env.text_in(line, title_, o);
+        if (!hint_.empty()) {
+            TextOpts h = hint_opts(t);
+            h.align = TextAlign::Center;
+            h.overflow = TextOverflow::Ellipsis;
+            env.text_in({line.x, y + title_h + 2.f, line.w, hint_h}, hint_, h);
+        }
+    }
+
+    bool on_event(const Event& e) override {
+        switch (e.type) {
+        case Event::Type::MouseMove:
+            hover_.target = bounds.contains(e.pos) ? 1.f : 0.f;
+            return false;
+        case Event::Type::MouseLeave:
+            hover_.target = 0.f;
+            return false;
+        case Event::Type::MousePress:
+            return e.button == MouseLeft && enabled && bounds.contains(e.pos);
+        case Event::Type::Click:
+            if (e.button != MouseLeft || !enabled) return false;
+            browse();
+            return true;
+        case Event::Type::KeyPress:
+            if (focused && (e.key == Key::Enter || e.key == Key::Space)) {
+                browse();
+                return true;
+            }
+            return false;
+        default:
+            return false;
+        }
+    }
+
+    void tick(Time t) override { hover_.advance(t.dt); }
+
+    const char* widget_type() const override { return "DropZone"; }
+
+private:
+    static constexpr float kPad = 16.f, kIcon = 24.f, kGap = 6.f;
+
+    TextOpts hint_opts(const Theme& t) const {
+        TextOpts o;
+        o.size = t.small_font_px;
+        o.color = t.text_dim;
+        return o;
+    }
+
+    void install_drop() {
+        // Folder drops are checked on arrival; files by pattern.
+        std::vector<std::string> pats = mode_ == FileDialogMode::Folder
+                                            ? std::vector<std::string>{}
+                                            : patterns_;
+        on_drop_files([this](std::vector<std::string> paths) { deliver(std::move(paths)); },
+                      std::move(pats));
+    }
+
+    void deliver(std::vector<std::string> paths) {
+        if (mode_ == FileDialogMode::Folder) {
+            std::vector<std::string> dirs;
+            for (auto& p : paths) {
+                std::error_code ec;
+                const std::filesystem::path fp(std::u8string(p.begin(), p.end())); // UTF-8
+                if (std::filesystem::is_directory(fp, ec))
+                    dirs.push_back(std::move(p));
+            }
+            paths = std::move(dirs);
+        }
+        if (paths.empty()) return;
+        if (!multiple_) paths.resize(1);
+        if (on_files_) {
+            auto fn = on_files_; // the handler may remove this zone
+            fn(std::move(paths));
+        }
+    }
+
+    // A dashed outline: dashes along the straight edges, between the
+    // rounded corners.
+    static void paint_dashes(const PaintEnv& env, Rect r, Color c, float radius) {
+        const float dash = 6.f, gap = 4.f, w = 1.5f;
+        const float rad = std::fmin(radius, std::fmin(r.w, r.h) * .5f);
+        auto edge = [&](Vec2 a, Vec2 b) {
+            Vec2 d{b.x - a.x, b.y - a.y};
+            float len = std::sqrt(d.x * d.x + d.y * d.y);
+            if (len <= 0) return;
+            Vec2 u{d.x / len, d.y / len};
+            // Centre the pattern so both ends look alike.
+            float n = std::floor((len + gap) / (dash + gap));
+            if (n < 1) {
+                env.list.line(a, b, c, w);
+                return;
+            }
+            float off = (len - (n * dash + (n - 1) * gap)) * .5f;
+            for (float i = 0; i < n; ++i) {
+                float s = off + i * (dash + gap);
+                env.list.line({a.x + u.x * s, a.y + u.y * s},
+                              {a.x + u.x * (s + dash), a.y + u.y * (s + dash)}, c, w);
+            }
+        };
+        edge({r.x + rad, r.y}, {r.right() - rad, r.y});
+        edge({r.right(), r.y + rad}, {r.right(), r.bottom() - rad});
+        edge({r.right() - rad, r.bottom()}, {r.x + rad, r.bottom()});
+        edge({r.x, r.bottom() - rad}, {r.x, r.y + rad});
+    }
+
+    std::string title_, hint_ = "or click to browse", dialog_title_;
+    std::vector<std::string> patterns_;
+    bool multiple_ = false;
+    FileDialogMode mode_ = FileDialogMode::Open;
+    Anim hover_{0, 0, 15};
+    std::function<void(std::vector<std::string>)> on_files_;
+    std::shared_ptr<char> alive_ = std::make_shared<char>(); // browse() answers check it
 };
 
 } // namespace slikui
@@ -28406,7 +28839,11 @@ private:
 //      slikui::glfw::GlfwInput input(window);      // after your own callbacks
 //      ...
 //      glfwPollEvents();
-//      input.dispatch(ctx);                          // or input.events()
+//      input.dispatch(ctx);                  // or input.events() + drops()
+//
+// Files dropped from the desktop arrive as FileDropEvents (drop_event; in
+// GlfwInput, drops()), at the cursor. GLFW reports no drag before the drop,
+// so nothing is highlighted while dragging.
 //
 // 3. GlfwWindow (glfw_window.hpp): creates the window and owns a GlfwInput.
 //
@@ -29302,6 +29739,18 @@ inline Event char_event(unsigned int codepoint) {
     return e;
 }
 
+// Files dropped on the window (glfwSetDropCallback), at the cursor: GLFW
+// moves it to the drop point first.
+inline FileDropEvent drop_event(GLFWwindow* w, int count, const char** paths) {
+    FileDropEvent d;
+    double x = 0, y = 0;
+    glfwGetCursorPos(w, &x, &y);
+    d.pos = {float(x), float(y)};
+    for (int i = 0; i < count; ++i)
+        if (paths && paths[i]) d.paths.emplace_back(paths[i]);
+    return d;
+}
+
 // Framebuffer size in PIXELS (glfwSetFramebufferSizeCallback).
 inline Event framebuffer_size_event(int width, int height) {
     Event e{};
@@ -29403,6 +29852,7 @@ public:
         prev_.scroll = glfwSetScrollCallback(window_, &on_scroll);
         prev_.key = glfwSetKeyCallback(window_, &on_key);
         prev_.chr = glfwSetCharCallback(window_, &on_char);
+        prev_.drop = glfwSetDropCallback(window_, &on_drop);
     }
 
     // Restores the callbacks that were installed before this GlfwInput.
@@ -29415,6 +29865,7 @@ public:
             glfwSetScrollCallback(window_, prev_.scroll);
             glfwSetKeyCallback(window_, prev_.key);
             glfwSetCharCallback(window_, prev_.chr);
+            glfwSetDropCallback(window_, prev_.drop);
         }
         auto& r = registry();
         r.erase(std::remove(r.begin(), r.end(), this), r.end());
@@ -29423,17 +29874,23 @@ public:
     GlfwInput(const GlfwInput&) = delete;
     GlfwInput& operator=(const GlfwInput&) = delete;
 
-    // Hand every queued event to `ctx` (call after glfwPollEvents).
+    // Hand every queued event to `ctx` (call after glfwPollEvents), then
+    // the queued file drops.
     void dispatch(Context& ctx) {
         // Swap first: a handler may pump events (modal loops) re-entrantly.
         std::vector<Event> batch;
+        std::vector<FileDropEvent> drops;
         batch.swap(events_);
+        drops.swap(drops_);
         for (const auto& e : batch) ctx.handle(e);
+        for (const auto& d : drops) ctx.handle(d);
     }
 
     // Queued events, for hosts that route them themselves (e.g. send mouse
     // events to the scene unless the UI is under the cursor). Clear it after.
     std::vector<Event>& events() { return events_; }
+    // Queued file drops (ctx.handle(drop) each), likewise. Clear it after.
+    std::vector<FileDropEvent>& drops() { return drops_; }
 
     GLFWwindow* window() const { return window_; }
 
@@ -29450,6 +29907,7 @@ private:
         GLFWscrollfun scroll = nullptr;
         GLFWkeyfun key = nullptr;
         GLFWcharfun chr = nullptr;
+        GLFWdropfun drop = nullptr;
     };
 
     // window -> GlfwInput, without claiming the window user pointer.
@@ -29505,11 +29963,18 @@ private:
         if (in->prev_.chr) in->prev_.chr(w, cp);
         in->events_.push_back(char_event(cp));
     }
+    static void on_drop(GLFWwindow* w, int count, const char** paths) {
+        GlfwInput* in = of(w);
+        if (!in) return;
+        if (in->prev_.drop) in->prev_.drop(w, count, paths);
+        in->drops_.push_back(drop_event(w, count, paths));
+    }
 
     GLFWwindow* window_;
     Prev prev_;
     Vec2 last_mouse_{};
     std::vector<Event> events_;
+    std::vector<FileDropEvent> drops_;
 };
 
 } // namespace slikui::glfw
@@ -29673,7 +30138,13 @@ private:
 //
 //      slikui::sdl::SdlInput input(window);
 //      while (SDL_PollEvent(&ev)) { input.process(ev); my_app(ev); }
-//      input.dispatch(ctx);                          // or input.events()
+//      input.dispatch(ctx);                  // or input.events() + drops()
+//
+// Files dragged in from the desktop: SDL sends one DROP_FILE per file
+// between DROP_BEGIN and DROP_COMPLETE, and DROP_POSITION while dragging.
+// translate() leaves these alone; DropCollector (which SdlInput uses) turns
+// them into FileDropEvents - drag-over positions, so the target is
+// highlighted, and one drop with every path. Dropped text is not handled.
 //
 // 3. SdlWindow (sdl_window.hpp): creates the window + GL context and owns an
 //    SdlInput.
@@ -29807,6 +30278,11 @@ inline SDL_WindowID event_window(const SDL_Event& e) {
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP: return e.key.windowID;
     case SDL_EVENT_TEXT_INPUT: return e.text.windowID;
+    case SDL_EVENT_DROP_BEGIN:
+    case SDL_EVENT_DROP_FILE:
+    case SDL_EVENT_DROP_TEXT:
+    case SDL_EVENT_DROP_COMPLETE:
+    case SDL_EVENT_DROP_POSITION: return e.drop.windowID;
     default:
         if (e.type >= SDL_EVENT_WINDOW_FIRST && e.type <= SDL_EVENT_WINDOW_LAST)
             return e.window.windowID;
@@ -29875,6 +30351,60 @@ inline bool translate(const SDL_Event& e, std::vector<Event>& out) {
     out.push_back(s);
     return true;
 }
+
+// --- file drops -------------------------------------------------------------------------
+
+// Turns SDL's drop events into FileDropEvents: DROP_POSITION -> Over (repeats
+// at the same point are skipped), DROP_FILE paths are collected, and
+// DROP_COMPLETE -> one Drop with them, or End when none came (the drag left
+// the window, or only text was dropped). Positions are window coordinates,
+// like mouse events.
+class DropCollector {
+public:
+    // Feeds one event. Returns true when it was a file drag event (consumed);
+    // false for anything else, DROP_TEXT included.
+    bool process(const SDL_Event& e, std::vector<FileDropEvent>& out) {
+        switch (e.type) {
+        case SDL_EVENT_DROP_BEGIN:
+            files_.clear();
+            have_pos_ = false;
+            return true;
+        case SDL_EVENT_DROP_POSITION: {
+            Vec2 p{e.drop.x, e.drop.y};
+            if (!have_pos_ || p.x != pos_.x || p.y != pos_.y) {
+                FileDropEvent d;
+                d.kind = FileDropEvent::Kind::Over;
+                d.pos = p;
+                out.push_back(std::move(d));
+            }
+            pos_ = p;
+            have_pos_ = true;
+            return true;
+        }
+        case SDL_EVENT_DROP_FILE:
+            if (e.drop.data) files_.emplace_back(e.drop.data);
+            pos_ = {e.drop.x, e.drop.y};
+            have_pos_ = true;
+            return true;
+        case SDL_EVENT_DROP_COMPLETE: {
+            FileDropEvent d;
+            d.kind = files_.empty() ? FileDropEvent::Kind::End : FileDropEvent::Kind::Drop;
+            d.pos = pos_;
+            d.paths.swap(files_);
+            out.push_back(std::move(d));
+            have_pos_ = false;
+            return true;
+        }
+        default:
+            return false;
+        }
+    }
+
+private:
+    std::vector<std::string> files_;
+    Vec2 pos_ = Vec2::zero();
+    bool have_pos_ = false;
+};
 
 // --- native file chooser -------------------------------------------------------------
 
@@ -30041,18 +30571,24 @@ public:
     bool process(const SDL_Event& e) {
         SDL_WindowID w = event_window(e);
         if (w != 0 && w != id_) return false;
+        if (drops_in_.process(e, drops_)) return true;
         return translate(e, events_);
     }
 
-    // Hand every queued event to `ctx`.
+    // Hand every queued event to `ctx`, then the queued file drops.
     void dispatch(Context& ctx) {
         std::vector<Event> batch;
+        std::vector<FileDropEvent> drops;
         batch.swap(events_); // a handler may pump events re-entrantly
+        drops.swap(drops_);
         for (const auto& e : batch) ctx.handle(e);
+        for (const auto& d : drops) ctx.handle(d);
     }
 
     // Queued events, for hosts that route them themselves. Clear it after.
     std::vector<Event>& events() { return events_; }
+    // Queued file drops (ctx.handle(drop) each), likewise. Clear it after.
+    std::vector<FileDropEvent>& drops() { return drops_; }
 
     SDL_Window* window() const { return window_; }
     SDL_WindowID window_id() const { return id_; }
@@ -30064,6 +30600,8 @@ private:
     SDL_Window* window_;
     SDL_WindowID id_;
     std::vector<Event> events_;
+    DropCollector drops_in_;
+    std::vector<FileDropEvent> drops_;
 };
 
 } // namespace slikui::sdl

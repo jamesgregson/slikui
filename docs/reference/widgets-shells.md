@@ -204,6 +204,50 @@ its own chooser with `ctx.set_file_dialog_host(host)`, where
 once, from any thread. A `done` destroyed without being called counts as a
 cancel.
 
+## DropZone
+
+A dashed box that takes files dragged in from the desktop, or opens
+`show_file_dialog` when clicked (or on Enter / Space when focused). Both
+routes end in `on_files`, always with at least one path: a cancelled
+chooser, or a drop where nothing matched, calls nothing. While files are
+dragged over it (SDL3 reports the drag; GLFW only the drop) it fills with
+the accent colour.
+
+=== "C++"
+
+    ```cpp
+    panel.add<slikui::DropZone>("Drop images here")
+        .set_patterns({"*.png", "*.jpg"})
+        .set_multiple(true)
+        .on_files([](std::vector<std::string> paths) {
+            for (auto& p : paths) load_image(p);
+        });
+    ```
+
+=== "Python"
+
+    ```python
+    panel.add(slikui.DropZone, "Drop images here",
+              patterns=["*.png", "*.jpg"], multiple=True,
+              on_files=lambda paths: [load_image(p) for p in paths])
+    ```
+
+| API | Signature |
+|-----|-----------|
+| `DropZone(title)` | default `"Drop files here"` |
+| `set_title` / `set_hint` | `(std::string)` - the two lines; the hint defaults to `"or click to browse"`, `""` hides it |
+| `set_patterns` | `(std::vector<std::string>)` - globs on the file name: which dropped files count, and the chooser's filter. Empty: every file |
+| `set_multiple` | `(bool)` - several files per drop or pick; otherwise only the first is kept |
+| `set_mode` | `(FileDialogMode)` - `Open` (files, the default) or `Folder`: the chooser picks a folder and drops keep only folders. `Save` counts as `Open` |
+| `set_dialog_title` | `(std::string)` - the chooser's title; empty: the zone's title |
+| `on_files` | `(std::function<void(std::vector<std::string>)>)` |
+| `browse` | `()` - open the chooser now, as a click does. An answer that arrives after the zone is gone is dropped |
+| `drag_over` | `() -> bool` - files are being dragged over it now |
+
+`DropZone` takes drops through `Widget::on_drop_files` (see
+[Files dropped from the desktop](../guide/input-events.md#files-dropped-from-the-desktop)),
+so calling `on_drop_files` on it yourself replaces its handler.
+
 ## FileBrowser
 
 Lists real directories for Open/Save flows. `set_path` starts it somewhere;

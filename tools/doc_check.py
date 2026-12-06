@@ -50,6 +50,7 @@ CPP_EXTRAS = {
     "TextOpts", "TextAlign", "TextVAlign", "TextOverflow", "TextMetrics", "TextBlock",
     "show_file_dialog", "FileDialogMode", "FileDialogOptions", "FileFilter",
     "FileDialogDone", "FileDialogHost", "filter_extensions", "native",
+    "FileDropEvent", "glob_match", "path_file_name", "path_matches",
 }
 
 # Python-side modules referenced by name in prose (not part of __all__)

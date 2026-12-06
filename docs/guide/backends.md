@@ -315,6 +315,35 @@ chooser is open slikui blocks the app's input. A host that returns `False`
 gets the `FileBrowser` instead; one that raises sends the exception out of
 `tick`, and the request ends as a cancel (`done([])`).
 
+### File drops
+
+Files dragged in from the desktop
+([routing](input-events.md#files-dropped-from-the-desktop)) arrive as
+`slikui::FileDropEvent`s - `Over` (the drag is at `pos`), `Drop` (`paths`
+at `pos`) or `End` (the drag left or was cancelled) - and
+`ctx.handle(drop)` applies each. `GlfwInput` and `SdlInput` queue them in
+`drops()`, beside `events()`, and their `dispatch(ctx)` delivers both; the
+window classes go through them. A loop that routes `events()` itself (as
+`examples/06_sdl_opengl` does) hands the drops over too:
+
+```cpp
+for (const slikui::FileDropEvent& d : input.drops()) ctx.handle(d);
+input.drops().clear();
+```
+
+| | GLFW | SDL3 |
+|---|---|---|
+| source | drop callback (`drop_event(window, count, paths)`) | `DROP_BEGIN`, `DROP_POSITION`, `DROP_FILE`..., `DROP_COMPLETE` (`sdl::DropCollector`) |
+| drag before the drop | not reported: nothing is highlighted | `Over` per new position, so the target is highlighted |
+| drop position | the cursor (GLFW moves it to the drop point) | the event's `x`, `y` |
+
+`translate()` leaves SDL's drop events alone; feed them to a
+`DropCollector` when you use it directly. Dropped text (`DROP_TEXT`) is not
+handled. Python: `slikui.GlfwInput` / `slikui.SdlInput` queue
+`slikui.FileDropEvent`s in order with the events (`take()`), and
+`App.handle` accepts both; `glfw_input.drop_event(window, paths)` and
+`sdl_input.DropCollector` are the lower levels.
+
 ### Sharing input with your scene
 
 Hosts that draw their own scene under the UI ask the Context where each

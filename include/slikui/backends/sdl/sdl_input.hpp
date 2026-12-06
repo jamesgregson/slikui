@@ -22,7 +22,13 @@
 //
 //      slikui::sdl::SdlInput input(window);
 //      while (SDL_PollEvent(&ev)) { input.process(ev); my_app(ev); }
-//      input.dispatch(ctx);                          // or input.events()
+//      input.dispatch(ctx);                  // or input.events() + drops()
+//
+// Files dragged in from the desktop: SDL sends one DROP_FILE per file
+// between DROP_BEGIN and DROP_COMPLETE, and DROP_POSITION while dragging.
+// translate() leaves these alone; DropCollector (which SdlInput uses) turns
+// them into FileDropEvents - drag-over positions, so the target is
+// highlighted, and one drop with every path. Dropped text is not handled.
 //
 // 3. SdlWindow (sdl_window.hpp): creates the window + GL context and owns an
 //    SdlInput.
@@ -157,6 +163,11 @@ inline SDL_WindowID event_window(const SDL_Event& e) {
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP: return e.key.windowID;
     case SDL_EVENT_TEXT_INPUT: return e.text.windowID;
+    case SDL_EVENT_DROP_BEGIN:
+    case SDL_EVENT_DROP_FILE:
+    case SDL_EVENT_DROP_TEXT:
+    case SDL_EVENT_DROP_COMPLETE:
+    case SDL_EVENT_DROP_POSITION: return e.drop.windowID;
     default:
         if (e.type >= SDL_EVENT_WINDOW_FIRST && e.type <= SDL_EVENT_WINDOW_LAST)
             return e.window.windowID;
@@ -225,6 +236,60 @@ inline bool translate(const SDL_Event& e, std::vector<Event>& out) {
     out.push_back(s);
     return true;
 }
+
+// --- file drops -------------------------------------------------------------------------
+
+// Turns SDL's drop events into FileDropEvents: DROP_POSITION -> Over (repeats
+// at the same point are skipped), DROP_FILE paths are collected, and
+// DROP_COMPLETE -> one Drop with them, or End when none came (the drag left
+// the window, or only text was dropped). Positions are window coordinates,
+// like mouse events.
+class DropCollector {
+public:
+    // Feeds one event. Returns true when it was a file drag event (consumed);
+    // false for anything else, DROP_TEXT included.
+    bool process(const SDL_Event& e, std::vector<FileDropEvent>& out) {
+        switch (e.type) {
+        case SDL_EVENT_DROP_BEGIN:
+            files_.clear();
+            have_pos_ = false;
+            return true;
+        case SDL_EVENT_DROP_POSITION: {
+            Vec2 p{e.drop.x, e.drop.y};
+            if (!have_pos_ || p.x != pos_.x || p.y != pos_.y) {
+                FileDropEvent d;
+                d.kind = FileDropEvent::Kind::Over;
+                d.pos = p;
+                out.push_back(std::move(d));
+            }
+            pos_ = p;
+            have_pos_ = true;
+            return true;
+        }
+        case SDL_EVENT_DROP_FILE:
+            if (e.drop.data) files_.emplace_back(e.drop.data);
+            pos_ = {e.drop.x, e.drop.y};
+            have_pos_ = true;
+            return true;
+        case SDL_EVENT_DROP_COMPLETE: {
+            FileDropEvent d;
+            d.kind = files_.empty() ? FileDropEvent::Kind::End : FileDropEvent::Kind::Drop;
+            d.pos = pos_;
+            d.paths.swap(files_);
+            out.push_back(std::move(d));
+            have_pos_ = false;
+            return true;
+        }
+        default:
+            return false;
+        }
+    }
+
+private:
+    std::vector<std::string> files_;
+    Vec2 pos_ = Vec2::zero();
+    bool have_pos_ = false;
+};
 
 // --- native file chooser -------------------------------------------------------------
 
@@ -391,18 +456,24 @@ public:
     bool process(const SDL_Event& e) {
         SDL_WindowID w = event_window(e);
         if (w != 0 && w != id_) return false;
+        if (drops_in_.process(e, drops_)) return true;
         return translate(e, events_);
     }
 
-    // Hand every queued event to `ctx`.
+    // Hand every queued event to `ctx`, then the queued file drops.
     void dispatch(Context& ctx) {
         std::vector<Event> batch;
+        std::vector<FileDropEvent> drops;
         batch.swap(events_); // a handler may pump events re-entrantly
+        drops.swap(drops_);
         for (const auto& e : batch) ctx.handle(e);
+        for (const auto& d : drops) ctx.handle(d);
     }
 
     // Queued events, for hosts that route them themselves. Clear it after.
     std::vector<Event>& events() { return events_; }
+    // Queued file drops (ctx.handle(drop) each), likewise. Clear it after.
+    std::vector<FileDropEvent>& drops() { return drops_; }
 
     SDL_Window* window() const { return window_; }
     SDL_WindowID window_id() const { return id_; }
@@ -414,6 +485,8 @@ private:
     SDL_Window* window_;
     SDL_WindowID id_;
     std::vector<Event> events_;
+    DropCollector drops_in_;
+    std::vector<FileDropEvent> drops_;
 };
 
 } // namespace slikui::sdl

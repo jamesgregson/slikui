@@ -130,6 +130,9 @@ callback only when given `fire_callback = true` and the value changes.
 | `Dialog` (and `MessageBox`, `FileBrowser`) | `on_close` | `void()` | nothing | closed by any means, once per close | - |
 | `FileBrowser` | `on_pick` | `void(std::string path)` | `str` | a file or folder chosen (the first, with `set_multiple`) | - |
 | `FileBrowser` | `on_pick_many` | `void(std::vector<std::string> paths)` | - | the files chosen | - |
+| `DropZone` | `on_files` | `void(std::vector<std::string> paths)` | - | files dropped on it or picked after a click; never empty | - |
+| any widget | `on_drop_files` | `void(std::vector<std::string> paths)` | - | files dropped on it or inside it that match its patterns | `Context::drop_files` |
+| `Context` | `on_files_dropped` | `void(std::vector<std::string> paths, Vec2 pos)` | - | files dropped where no widget took them | `Context::drop_files` |
 | `show_file_dialog` | `done` | `void(std::vector<std::string> paths)` | - | the chooser closed: the paths, or none when cancelled. Runs on the UI thread | - |
 
 Row indices for `TreeView` are positions in the list you passed to

@@ -10,6 +10,7 @@
 //   tick(Time)           -> advance animation state
 #pragma once
 
+#include "slikui/core/file_dialog.hpp"
 #include "slikui/core/input.hpp"
 #include "slikui/core/math.hpp"
 #include "slikui/core/time.hpp"
@@ -19,6 +20,7 @@
 #include "slikui/widgets/env.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -319,6 +321,31 @@ public:
     Widget& set_cursor(Cursor c) { hover_cursor_ = c; return *this; }
     Cursor cursor() const { return hover_cursor_; }
 
+    // --- file drops ---
+    //
+    // Files dragged from the desktop (Explorer, Finder, ...) and dropped on
+    // this widget or anything inside it. The nearest ancestor with a handler
+    // whose `patterns` match at least one path takes the drop and gets the
+    // matching paths; when none match, the search continues outward, then
+    // ends at Context::on_files_dropped. Patterns are globs on the file name
+    // ("*.png"; `*`, `?`, case-insensitive); empty accepts every path,
+    // folders included. Pass an empty function to stop taking drops.
+    //
+    // While files are dragged over the window (hosts that report it: SDL3),
+    // the widget that would take them is Context::file_drag_target() and
+    // gets an accent outline (Context::set_drop_highlight).
+    Widget& on_drop_files(std::function<void(std::vector<std::string>)> f,
+                          std::vector<std::string> patterns = {}) {
+        drop_fn_ = std::move(f);
+        drop_patterns_ = std::move(patterns);
+        return *this;
+    }
+    bool accepts_file_drops() const { return bool(drop_fn_); }
+    const std::vector<std::string>& drop_patterns() const { return drop_patterns_; }
+    // True for widgets that draw their own drag-over state (DropZone): the
+    // Context then skips its outline.
+    virtual bool paints_drop_highlight() const { return false; }
+
     // --- texture ownership (Image and friends) ---
 
     // Widgets that own GPU-side textures (fonts, images) report pending
@@ -353,6 +380,8 @@ protected:
     std::string tooltip_;       // hover-delay tooltip text
     Widget* context_menu_ = nullptr;  // right-click target (borrowed, see above)
     Cursor hover_cursor_ = Cursor::Arrow; // requested while hovered
+    std::function<void(std::vector<std::string>)> drop_fn_; // on_drop_files
+    std::vector<std::string> drop_patterns_;
     bool expand_ = false;       // set_expand: share leftover main-axis space
 
     friend class Context;

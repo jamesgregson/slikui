@@ -38,6 +38,20 @@ class Dialog; // widgets/shells.hpp - floating shell layer (see open_dialog)
 // and is then clamped fully inside the frame.
 enum class PopupDir : std::uint8_t { Below, Above, Right, Left };
 
+// A file drag or drop as a host reports it (GlfwInput, SdlInput queue these
+// beside their Events). Context::handle(drop) applies it: Over ->
+// drag_files_over, Drop -> drop_files, End -> drag_files_end.
+struct FileDropEvent {
+    enum class Kind : std::uint8_t {
+        Over, // files are being dragged at pos (SDL3 only)
+        Drop, // paths were dropped at pos
+        End,  // the drag left the window or was cancelled
+    };
+    Kind kind = Kind::Drop;
+    Vec2 pos = Vec2::zero();        // logical px, like mouse events
+    std::vector<std::string> paths; // Drop: UTF-8 paths
+};
+
 // Pushes a tooltip popup showing `text` at `pos`; returns it. Defined after
 // Context (needs the complete type); declared here so Context can call it.
 Widget& show_tooltip_for(Context& ctx, const std::string& text, Vec2 pos);
@@ -168,6 +182,52 @@ public:
         if (clipboard_sink_) clipboard_sink_(std::move(text));
     }
 
+    // --- file drops (host-provided) ---
+    //
+    // Files dragged in from the desktop. The host reports them: GlfwInput and
+    // SdlInput do (and GlfwWindow / SdlWindow through them). drop_files hands
+    // the paths to the nearest widget under `pos` that takes them
+    // (Widget::on_drop_files, filtered by its patterns), else to
+    // on_files_dropped, and returns true when one of them took the drop.
+    // A drop closes open popups unless it lands on one. While a modal dialog
+    // is open only drops on it (or a popup) count, and while a host file
+    // chooser is open none do. `pos` is in logical px, like mouse events.
+    bool drop_files(Vec2 pos, std::vector<std::string> paths);
+    // Optional, for hosts that report the drag before the drop (SDL3): files
+    // are being dragged at `pos`. Sets file_drag_target(), which is
+    // highlighted. File names are not known yet, so every widget with a drop
+    // handler counts, whatever its patterns.
+    void drag_files_over(Vec2 pos);
+    // Applies a host's FileDropEvent (see above).
+    void handle(const FileDropEvent& d) {
+        switch (d.kind) {
+        case FileDropEvent::Kind::Over: drag_files_over(d.pos); break;
+        case FileDropEvent::Kind::Drop: drop_files(d.pos, d.paths); break;
+        case FileDropEvent::Kind::End: drag_files_end(); break;
+        }
+    }
+    // The drag left the window or was cancelled (drop_files ends it too).
+    void drag_files_end() {
+        file_drag_active_ = false;
+        drag_target_ = nullptr;
+    }
+    bool file_drag_active() const { return file_drag_active_; }
+    // The widget files dragged now would go to; null when none would (or
+    // no drag is reported).
+    Widget* file_drag_target() const { return drag_target_; }
+    // Files dropped where no widget takes them, with the drop position.
+    Context& on_files_dropped(std::function<void(std::vector<std::string>, Vec2)> f) {
+        files_dropped_ = std::move(f);
+        return *this;
+    }
+    // The accent outline over file_drag_target() (default on). Widgets that
+    // paint their own (Widget::paints_drop_highlight) never get it.
+    Context& set_drop_highlight(bool on) {
+        drop_highlight_ = on;
+        return *this;
+    }
+    bool drop_highlight() const { return drop_highlight_; }
+
     // --- posted work ---
     //
     // Runs `f` on the UI thread at the start of the next tick(), outside
@@ -285,6 +345,8 @@ public:
         dialogs_.clear(); // dialog entries (owned dialogs move to closing_)
         host_dialog_done_.clear(); // app callbacks of open host choosers
         host_dialogs_open_ = 0;
+        files_dropped_ = nullptr; // may hold Python callables
+        drag_files_end();
         {
             std::lock_guard<std::mutex> lock(posted_->mutex);
             posted_->items.clear(); // posted closures may hold callbacks
@@ -423,12 +485,22 @@ public:
         const PaintEnv env{list, theme_, fonts_.body(), &fonts_, {0, 0, frame_.x, frame_.y}};
         if (clear) list.rect({0, 0, frame_.x, frame_.y}, theme_.background);
         // Layers, bottom to top: tree, toasts, modal dim, dialogs, popups.
-        if (root_) root_->paint_tree(env);
+        // A file-drag outline goes on top of its target's layer.
+        if (root_) {
+            root_->paint_tree(env);
+            paint_drop_highlight(env, root_.get());
+        }
         for (auto& ts : toasts_) ts.widget->paint_tree(env);
         if (topmost_modal()) // dim everything under dialogs
             list.rect({0, 0, frame_.x, frame_.y}, Color::black().faded(.45f));
-        for (auto& d : dialogs_) d.widget->paint_tree(env);
-        for (auto& p : popups_) p.widget->paint_tree(env);
+        for (auto& d : dialogs_) {
+            d.widget->paint_tree(env);
+            paint_drop_highlight(env, d.widget);
+        }
+        for (auto& p : popups_) {
+            p.widget->paint_tree(env);
+            paint_drop_highlight(env, p.widget);
+        }
         // After painting: widgets that lay out text in paint() (Slider's
         // value) rasterize new glyphs into the atlas there, and the sink
         // must see them this frame, not the next.
@@ -856,6 +928,7 @@ private:
             if (n.widget == w) n.widget = nullptr;
         if (menu_bar_ == w) menu_bar_ = nullptr;
         if (menu_return_ == w) menu_return_ = nullptr;
+        if (drag_target_ == w) drag_target_ = nullptr;
         // A popup anchored to it stays where it is, unanchored.
         for (auto& p : popups_) {
             if (p.anchor == w) {
@@ -890,6 +963,33 @@ private:
         default:
             return false;
         }
+    }
+
+    // Files at `pos` go nowhere: a host chooser is open, or a modal dialog
+    // and `pos` is outside it (popups above it still count).
+    bool drop_blocked(Vec2 pos) {
+        if (host_dialog_open()) return true;
+        Widget* modal = topmost_modal();
+        return modal && topmost_popup_containing(pos) < 0 && !inside_hit_any(*modal, pos);
+    }
+    static bool takes_drops(const Widget& w) { return w.drop_fn_ && w.enabled; }
+
+    // The accent outline over the file-drag target, when it is in `layer`
+    // (a root, dialog or popup), clipped like the target's content.
+    void paint_drop_highlight(const PaintEnv& env, const Widget* layer) const {
+        const Widget* t = drag_target_;
+        if (!t || !drop_highlight_ || t->paints_drop_highlight()) return;
+        Rect r = t->bounds;
+        const Widget* top = t;
+        for (const Widget* w = t; w; w = w->parent) {
+            if (!w->visible) return;
+            if (w != t)
+                if (std::optional<Rect> c = w->clip_rect()) r = r.intersect(*c);
+            top = w;
+        }
+        if (top != layer || r.empty()) return;
+        env.list.rect(r, theme_.accent.faded(.12f), theme_.radius);
+        env.list.hollow_rect(r.inset(1.f), theme_.accent, 2.f, theme_.radius);
     }
 
     // Topmost widget under `pos`, ignoring mouse capture.
@@ -1299,6 +1399,12 @@ private:
     std::vector<ToastEntry> toasts_;
     Theme seen_theme_; // theme as of the last tick (theme_changed detection)
 
+    // file drops: app fallback, drag-over state
+    std::function<void(std::vector<std::string>, Vec2)> files_dropped_;
+    Widget* drag_target_ = nullptr;
+    bool file_drag_active_ = false;
+    bool drop_highlight_ = true;
+
     // cursor shape host callback + last-requested shape
     std::function<void(Cursor)> cursor_host_;
     Cursor cursor_current_ = Cursor::Arrow;
@@ -1534,6 +1640,48 @@ inline void Context::handle_event(const Event& e) {
     case T::PopupClosed:
         return;
     }
+}
+
+inline bool Context::drop_files(Vec2 pos, std::vector<std::string> paths) {
+    drag_files_end();
+    if (paths.empty() || host_dialog_open()) return false;
+    bool taken = false;
+    {
+        Busy busy(*this);
+        close_tooltip();
+        if (has_popups() && topmost_popup_containing(pos) < 0) close_popups();
+        if (!drop_blocked(pos)) {
+            for (Widget* w = hit_test_uncaptured(pos); w && !taken; w = w->parent) {
+                if (!takes_drops(*w)) continue;
+                std::vector<std::string> ok;
+                for (const auto& p : paths)
+                    if (path_matches(w->drop_patterns_, p)) ok.push_back(p);
+                if (ok.empty()) continue;
+                auto fn = w->drop_fn_; // the handler may remove its widget
+                fn(std::move(ok));
+                taken = true;
+            }
+            if (!taken && files_dropped_) {
+                auto fn = files_dropped_;
+                fn(std::move(paths), pos);
+                taken = true;
+            }
+        }
+        end_menu_session_if_closed();
+    }
+    flush_closing();
+    return taken;
+}
+
+inline void Context::drag_files_over(Vec2 pos) {
+    file_drag_active_ = true;
+    drag_target_ = nullptr;
+    if (drop_blocked(pos)) return;
+    for (Widget* w = hit_test_uncaptured(pos); w; w = w->parent)
+        if (takes_drops(*w)) {
+            drag_target_ = w;
+            return;
+        }
 }
 
 inline void Context::handle_press(const Event& in) {

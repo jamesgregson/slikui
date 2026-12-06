@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace slikui {
@@ -59,6 +60,48 @@ inline std::vector<std::string> filter_extensions(const FileFilter& f) {
     }
     if (out.empty()) out.push_back("*");
     return out;
+}
+
+// True when `name` matches the glob `pattern`: `*` is any run of
+// characters, `?` any one, and letters match case-insensitively (ASCII).
+inline bool glob_match(std::string_view pattern, std::string_view name) {
+    auto lower = [](char ch) { return (ch >= 'A' && ch <= 'Z') ? char(ch - 'A' + 'a') : ch; };
+    size_t p = 0, n = 0, star = std::string_view::npos, mark = 0;
+    while (n < name.size()) {
+        if (p < pattern.size() && (pattern[p] == '?' || lower(pattern[p]) == lower(name[n]))) {
+            ++p;
+            ++n;
+        } else if (p < pattern.size() && pattern[p] == '*') {
+            star = p++;
+            mark = n;
+        } else if (star != std::string_view::npos) {
+            p = star + 1;
+            n = ++mark;
+        } else {
+            return false;
+        }
+    }
+    while (p < pattern.size() && pattern[p] == '*') ++p;
+    return p == pattern.size();
+}
+
+// The last component of a path ("/a/b.png" -> "b.png", "C:\\d\\" -> "d"),
+// split at '/' and '\\'; trailing separators are ignored.
+inline std::string_view path_file_name(std::string_view path) {
+    while (path.size() > 1 && (path.back() == '/' || path.back() == '\\')) path.remove_suffix(1);
+    size_t cut = path.find_last_of("/\\");
+    if (cut == std::string_view::npos || path.size() == 1) return path; // "name", "/"
+    return path.substr(cut + 1);
+}
+
+// True when `path`'s file name matches one of `patterns` (glob_match); an
+// empty list matches every path.
+inline bool path_matches(const std::vector<std::string>& patterns, std::string_view path) {
+    if (patterns.empty()) return true;
+    std::string_view name = path_file_name(path);
+    for (const auto& p : patterns)
+        if (glob_match(p, name)) return true;
+    return false;
 }
 
 // Receives the chosen paths; empty when the user cancelled.

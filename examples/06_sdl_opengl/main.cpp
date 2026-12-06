@@ -79,6 +79,15 @@ int main() {
                                 : std::to_string(paths.size()) + " files chosen");
             });
     });
+    // Or drag files in from the desktop: SDL reports the drag, so the zone
+    // lights up before the drop. A click on it opens the chooser too.
+    panel.add<slikui::DropZone>("Drop images here")
+        .set_patterns({"*.png", "*.jpg"})
+        .set_multiple(true)
+        .on_files([&picked](std::vector<std::string> paths) {
+            picked.set_text(paths.size() == 1 ? paths[0]
+                                              : std::to_string(paths.size()) + " files dropped");
+        });
 
     auto last = std::chrono::steady_clock::now();
     double now = 0;
@@ -109,6 +118,9 @@ int main() {
             }
         }
         win.input().events().clear();
+        // File drags and drops (always the UI's).
+        for (const slikui::FileDropEvent& d : win.input().drops()) ctx.handle(d);
+        win.input().drops().clear();
 
         float scale = win.ui_scale();
         sink.set_scale(scale);

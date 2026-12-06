@@ -40,6 +40,33 @@
   `selections` / `on_pick_many`. `glfw_input.attach_services` and
   `sdl_input.attach_services` install the native chooser; pass
   `native_file_dialogs=False` to opt out.
+- **Files dropped from the desktop.** `Widget::on_drop_files(fn,
+  patterns)` takes files dragged onto the widget or anything inside it.
+  The nearest widget whose patterns (globs on the file name) match gets
+  the matching paths; a drop that matches nothing moves outward, then to
+  `Context::on_files_dropped(fn(paths, pos))`. Modal dialogs, popups and
+  open file choosers are respected. While files are dragged over the window
+  (SDL3), `Context::file_drag_target()` gets an accent outline
+  (`set_drop_highlight`). Hosts report drops with `Context::drop_files`,
+  `drag_files_over` and `drag_files_end`, or a `FileDropEvent` through
+  `Context::handle`.
+- **Drops on GLFW and SDL3.** `GlfwInput` installs a drop callback
+  (`glfw::drop_event`), and `SdlInput` turns SDL's drop events into one drop
+  with every path plus drag positions (`sdl::DropCollector`). Both queue
+  `FileDropEvent`s in `drops()` and deliver them in `dispatch`, so
+  `GlfwWindow` and `SdlWindow` need no change.
+- **`DropZone`**: a dashed box to drop files on, or click to choose them
+  with `show_file_dialog`. `set_patterns`, `set_multiple`, `set_mode`
+  (files or a folder) and `on_files`. It lights up while files are dragged
+  over it. The showcase's Media page and `examples/06_sdl_opengl` have one.
+- `glob_match`, `path_file_name` and `path_matches` (in
+  `core/file_dialog.hpp`); `FileBrowser` uses the same glob matching.
+- **Python**: `Widget.on_drop_files`, `Context.drop_files` /
+  `drag_files_over` / `drag_files_end` / `on_files_dropped` /
+  `file_drag_target` / `drop_highlight`, `App.drop_files`,
+  `slikui.FileDropEvent`, `slikui.DropZone`; `glfw_input` and `sdl_input`
+  deliver drops (`drop_event`, `DropCollector`). Python widgets may
+  override `paints_drop_highlight`.
 - `Context::post(fn)`: run a function on the UI thread at the start of the
   next `tick()`. Safe to call from any thread. If `fn` throws, the
   exception leaves `tick()` and the functions queued after it run at the

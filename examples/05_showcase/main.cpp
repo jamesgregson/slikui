@@ -251,6 +251,7 @@ struct UI {
 
     ImageView* image_view = nullptr;
     CompareView* compare = nullptr;
+    DropZone* dropzone = nullptr;
 
     LevelMeter* meter = nullptr;
     std::vector<Button*> meter_set_buttons;
@@ -661,6 +662,22 @@ static void build_ui(Context& ctx, UI& ui) {
         ui.compare->set_pixels_b(w, h, pb.data());
         ui.compare->set_fraction(0.5f);
     }
+    // Files from the desktop: the zone takes any files (or a click opens
+    // the chooser); drops elsewhere reach the app-wide handler.
+    auto names = [](const std::vector<std::string>& paths) {
+        std::string out;
+        for (const auto& p : paths)
+            out += (out.empty() ? "" : ", ") + std::string(path_file_name(p));
+        return out;
+    };
+    ui.dropzone = &p5.add<DropZone>("Drop files here");
+    ui.dropzone->set_multiple(true).on_files([&demo, names](std::vector<std::string> paths) {
+        demo.say("dropzone -> " + std::to_string(paths.size()) + " file(s): " + names(paths),
+                 LogView::Level::Success);
+    });
+    ctx.on_files_dropped([&demo, names](std::vector<std::string> paths, Vec2) {
+        demo.say("dropped outside the zone: " + names(paths));
+    });
     ui.pages.push_back(&p5);
 
     // --- page 6: Custom ---------------------------------------------------
@@ -879,6 +896,11 @@ static int run_smoke(const char* ppm_path) {
     wheel(ctx, center(*ui.image_view), 1.f);
     ui.compare->set_fraction(0.35f);
     ui.demo.say("compare -> 0.35");
+    frame(0.016);
+    // Files "dropped" by the host: on the zone, then elsewhere.
+    ctx.drag_files_over(center(*ui.dropzone));
+    ctx.drop_files(center(*ui.dropzone), {"/demo/photo.png", "/demo/notes.txt"});
+    ctx.drop_files(center(*ui.image_view), {"/demo/song.ogg"});
     frame(0.016);
 
     // --- Custom page: real meter scrub at 60%, then the 100% set button ---

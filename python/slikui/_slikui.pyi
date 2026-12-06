@@ -874,6 +874,43 @@ class Event:
 
     MULTI_CLICK_SLOP: float = 4.0
 
+class FileDropEvent:
+    """
+    A file drag or drop as a host reports it; Context.handle(drop) applies it. GlfwInput / SdlInput queue these among their events.
+    """
+
+    def __init__(self, kind: FileDropEvent.Kind = FileDropEvent.Kind.Drop, pos: Vec2 | tuple[float, float] = ..., paths: Sequence[str] = []) -> None: ...
+
+    class Kind(enum.Enum):
+        Over = 0
+        """Files are being dragged at pos (SDL3)."""
+
+        Drop = 1
+        """paths were dropped at pos."""
+
+        End = 2
+        """The drag left the window or was cancelled."""
+
+    @property
+    def kind(self) -> FileDropEvent.Kind: ...
+
+    @kind.setter
+    def kind(self, arg: FileDropEvent.Kind, /) -> None: ...
+
+    @property
+    def pos(self) -> Vec2: ...
+
+    @pos.setter
+    def pos(self, arg: Vec2, /) -> None: ...
+
+    @property
+    def paths(self) -> list[str]: ...
+
+    @paths.setter
+    def paths(self, arg: Sequence[str], /) -> None: ...
+
+    def __repr__(self) -> str: ...
+
 class TexFormat(enum.Enum):
     Alpha8 = 0
 
@@ -1304,7 +1341,12 @@ class Context:
 
     def find(self, id: str) -> Widget: ...
 
+    @overload
     def handle(self, event: Event) -> None: ...
+
+    @overload
+    def handle(self, drop: FileDropEvent) -> None:
+        """Apply a host's FileDropEvent (drag over, drop, end)."""
 
     def set_focus(self, widget: Widget | None) -> None:
         """Move keyboard focus (None clears it); notifies both widgets."""
@@ -1383,6 +1425,38 @@ class Context:
         """
         Use the system file chooser for show_file_dialog (Windows IFileDialog, macOS NSOpenPanel, zenity/kdialog on Linux). parent: the native window handle to keep it over (HWND, NSWindow*), or 0. False when this platform has none. The GLFW and SDL attach_services call this.
         """
+
+    def drop_files(self, pos: Vec2 | tuple[float, float], paths: Sequence[str]) -> bool:
+        """
+        Files dropped at pos (logical px): the nearest widget under it whose on_drop_files patterns match takes them, else on_files_dropped. True when one of them took the drop.
+        """
+
+    def drag_files_over(self, pos: Vec2 | tuple[float, float]) -> None:
+        """
+        Files are being dragged at pos (hosts that report it: SDL3); sets file_drag_target, which is highlighted.
+        """
+
+    def drag_files_end(self) -> None:
+        """The drag left the window or was cancelled."""
+
+    @property
+    def file_drag_active(self) -> bool: ...
+
+    @property
+    def file_drag_target(self) -> Widget:
+        """The widget files dragged now would go to, or None."""
+
+    def on_files_dropped(self, fn: Callable[[Sequence[str], Vec2], None] | None) -> Context:
+        """
+        fn(paths, pos) for files dropped where no widget takes them; None removes it.
+        """
+
+    @property
+    def drop_highlight(self) -> bool:
+        """Accent outline over file_drag_target (default True)."""
+
+    @drop_highlight.setter
+    def drop_highlight(self, arg: bool, /) -> None: ...
 
     @property
     def host_dialog_open(self) -> bool:
@@ -1554,6 +1628,22 @@ class Widget:
     def request_focus(self) -> None:
         """Give this widget keyboard focus (it receives FocusGained)."""
 
+    def on_drop_files(self, fn: Callable[[Sequence[str]], None] | None, patterns: Sequence[str] = []) -> Widget:
+        """
+        fn(paths) for files dropped on this widget or inside it. patterns: globs on the file name (['*.png']; empty: every path) - fn gets the matching paths, and a drop with none moves on outward. None stops taking drops.
+        """
+
+    @property
+    def accepts_file_drops(self) -> bool: ...
+
+    @property
+    def drop_patterns(self) -> list[str]: ...
+
+    def paints_drop_highlight(self) -> bool:
+        """
+        Override to return True when the widget draws its own drag-over state (check ctx.file_drag_target); the Context outline is then skipped.
+        """
+
     def set_cursor(self, cursor: Cursor) -> Widget:
         """Cursor shape requested while hovered (needs a cursor host)."""
 
@@ -1677,6 +1767,8 @@ class Widget:
     def add_tabs(self) -> Tabs: ...
 
     def add_dropdown(self) -> Dropdown: ...
+
+    def add_dropzone(self, title: str = 'Drop files here') -> DropZone: ...
 
     def add_image(self, name: str) -> Image: ...
 
@@ -2241,6 +2333,8 @@ class PropertyGrid(Column):
 
     def add_dropdown(self) -> Dropdown: ...
 
+    def add_dropzone(self, title: str = 'Drop files here') -> DropZone: ...
+
     def add_image(self, name: str) -> Image: ...
 
     def add_splitter(self, vertical: bool = False) -> Splitter: ...
@@ -2334,6 +2428,8 @@ class PropertyRow(Widget):
     def add_tabs(self) -> Tabs: ...
 
     def add_dropdown(self) -> Dropdown: ...
+
+    def add_dropzone(self, title: str = 'Drop files here') -> DropZone: ...
 
     def add_image(self, name: str) -> Image: ...
 
@@ -2491,6 +2587,8 @@ class ScrollArea(Widget):
     def add_tabs(self) -> Tabs: ...
 
     def add_dropdown(self) -> Dropdown: ...
+
+    def add_dropzone(self, title: str = 'Drop files here') -> DropZone: ...
 
     def add_image(self, name: str) -> Image: ...
 
@@ -2713,6 +2811,8 @@ class Splitter(Widget):
 
     def add_dropdown(self) -> Dropdown: ...
 
+    def add_dropzone(self, title: str = 'Drop files here') -> DropZone: ...
+
     def add_image(self, name: str) -> Image: ...
 
     def add_splitter(self, vertical: bool = False) -> Splitter: ...
@@ -2861,6 +2961,8 @@ class GroupBox(Panel):
 
     def add_dropdown(self) -> Dropdown: ...
 
+    def add_dropzone(self, title: str = 'Drop files here') -> DropZone: ...
+
     def add_image(self, name: str) -> Image: ...
 
     def add_splitter(self, vertical: bool = False) -> Splitter: ...
@@ -2975,6 +3077,8 @@ class StatusBar(Row):
     def add_tabs(self) -> Tabs: ...
 
     def add_dropdown(self) -> Dropdown: ...
+
+    def add_dropzone(self, title: str = 'Drop files here') -> DropZone: ...
 
     def add_image(self, name: str) -> Image: ...
 
@@ -3104,6 +3208,47 @@ class ImageView(Widget):
 
     @property
     def height(self) -> int: ...
+
+class DropZone(Widget):
+    """
+    A dashed box to drop files on, or click (Enter / Space) to choose them with show_file_dialog. on_files(paths) gets at least one path.
+    """
+
+    def set_title(self, value: str) -> DropZone: ...
+
+    def set_hint(self, value: str) -> DropZone: ...
+
+    def set_patterns(self, value: Sequence[str]) -> DropZone: ...
+
+    def set_multiple(self, value: bool) -> DropZone: ...
+
+    def set_mode(self, value: FileBrowser.Mode) -> DropZone: ...
+
+    def set_dialog_title(self, value: str) -> DropZone: ...
+
+    def on_files(self, value: Callable[[Sequence[str]], None]) -> DropZone: ...
+
+    @property
+    def title(self) -> str: ...
+
+    @property
+    def hint(self) -> str: ...
+
+    @property
+    def patterns(self) -> list[str]: ...
+
+    @property
+    def multiple(self) -> bool: ...
+
+    @property
+    def mode(self) -> FileBrowser.Mode: ...
+
+    @property
+    def drag_over(self) -> bool:
+        """True while files are dragged over it."""
+
+    def browse(self) -> None:
+        """Open the chooser, as a click does."""
 
 class CompareView(Widget):
     def __init__(self, id: str = '') -> None: ...

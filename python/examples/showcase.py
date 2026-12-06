@@ -175,7 +175,7 @@ class UI:
         self.prop_opacity = None
         self.acc_geo = self.acc_sh = self.expander = None
         self.vsplit = self.scroll = None
-        self.image_view = self.compare = None
+        self.image_view = self.compare = self.dropzone = None
         self.meter = None
         self.meter_set_buttons = []
         self.file_dialog = None
@@ -498,6 +498,17 @@ def build_ui(app, ui):
     ui.compare.set_pixels_a(pa)
     ui.compare.set_pixels_b(pb)
     ui.compare.set_fraction(0.5)
+    # Files from the desktop: the zone takes any files (or a click opens
+    # the chooser); drops elsewhere reach the app-wide handler.
+
+    def names(paths):
+        return ", ".join(p.rstrip("/\\").replace("\\", "/").rsplit("/", 1)[-1] for p in paths)
+
+    ui.dropzone = p5.add(slikui.DropZone, "Drop files here", multiple=True)
+    ui.dropzone.on_files(lambda paths: ui.demo.say(
+        f"dropzone -> {len(paths)} file(s): {names(paths)}", OK))
+    app.ctx.on_files_dropped(
+        lambda paths, pos: ui.demo.say(f"dropped outside the zone: {names(paths)}"))
     ui.pages.append(p5)
 
     # --- page 6: Custom ---------------------------------------------------
@@ -721,6 +732,11 @@ def run_smoke(png_path):
     wheel(center(ui.image_view), 1.0)
     ui.compare.set_fraction(0.35)
     ui.demo.say("compare -> 0.35")
+    frame()
+    # Files "dropped" by the host: on the zone, then elsewhere.
+    app.ctx.drag_files_over(center(ui.dropzone))
+    app.ctx.drop_files(center(ui.dropzone), ["/demo/photo.png", "/demo/notes.txt"])
+    app.ctx.drop_files(center(ui.image_view), ["/demo/song.ogg"])
     frame()
 
     # --- Custom page: real meter scrub at 60%, then the 100% set button ---
