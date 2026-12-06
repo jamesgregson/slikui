@@ -117,6 +117,7 @@ callback only when given `fire_callback = true` and the value changes.
 | `TextArea` | `on_change` | `void(std::string_view text)` | `str` | every edit | `set_text` |
 | `ListView` | `on_select` | `void(size_t index)` | `int` | a row clicked, or moved to with keys | `set_selected` |
 | `ListView` | `on_activate` | `void(size_t index)` | `int` | double-click, or Enter/Space | - |
+| `ListView` | `on_selection_change` | `void(std::vector<size_t> rows)` | - | the user changed the selected rows (click, modified click, keys) | `set_selection` |
 | `Dropdown` | `on_select` | `void(size_t index)` | `int` | an item chosen | `set_selected` |
 | `TreeView` | `on_select` | `void(size_t row)` | `int` | a row clicked, or moved to with keys | `set_selected` |
 | `TreeView` | `on_toggle` | `void(size_t row, bool open)` | `int, bool` | a row opened or closed by its arrow or Left/Right | `set_expanded(row, open)` |
@@ -127,7 +128,9 @@ callback only when given `fire_callback = true` and the value changes.
 | `Splitter` | `on_change` | `void(float fraction)` | `float` | divider dragged, or keys | `set_fraction` |
 | `Menu` | `on_open` / `on_close` | `void()` | nothing | about to open / after it closed (any reason) | - |
 | `Dialog` (and `MessageBox`, `FileBrowser`) | `on_close` | `void()` | nothing | closed by any means, once per close | - |
-| `FileBrowser` | `on_pick` | `void(std::string path)` | `str` | a file or folder chosen | - |
+| `FileBrowser` | `on_pick` | `void(std::string path)` | `str` | a file or folder chosen (the first, with `set_multiple`) | - |
+| `FileBrowser` | `on_pick_many` | `void(std::vector<std::string> paths)` | - | the files chosen | - |
+| `show_file_dialog` | `done` | `void(std::vector<std::string> paths)` | - | the chooser closed: the paths, or none when cancelled. Runs on the UI thread | - |
 
 Row indices for `TreeView` are positions in the list you passed to
 `set_rows`, whether or not the row is currently visible.

@@ -5,6 +5,7 @@
 // exactly as GLFW would. Hidden window; prints SKIP and passes without a
 // display.
 #include "slikui/backends/glfw/glfw_input.hpp"
+#include "slikui/backends/software/software.hpp"
 
 #include <cstdio>
 #include <vector>
@@ -83,6 +84,17 @@ int main() {
         glfwTerminate();
         std::printf("SKIP no window (%d mapping failures)\n", failures);
         return failures ? 1 : 0;
+    }
+
+    // attach_services installs the system file chooser for show_file_dialog
+    // (not opened here: it would wait for a user).
+    {
+        software::Target target(64, 64);
+        software::Sink sink(target);
+        Context ctx(sink);
+        EXPECT(!ctx.file_dialog_host());
+        glfw::attach_services(ctx, w);
+        EXPECT(bool(ctx.file_dialog_host()) == native::has_file_dialog_host());
     }
 
     // The host installs its own callbacks first; GlfwInput must chain them.

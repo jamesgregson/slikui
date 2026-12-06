@@ -487,10 +487,15 @@ private:
 // Mode::Folder picks a directory instead: only folders are listed, there is
 // no name field, and Choose picks the selected folder (or, with none
 // selected, the one being shown).
+// set_multiple(true) lets Open pick several files (Ctrl/Cmd- and
+// Shift-click); the name field then lists them quoted: "a.png" "b.png".
+//
+// Apps usually reach this through show_file_dialog, which prefers the
+// host's native chooser and falls back to a FileBrowser.
 // ---------------------------------------------------------------------------
 class FileBrowser : public Dialog {
 public:
-    enum class Mode : std::uint8_t { Open, Save, Folder };
+    using Mode = FileDialogMode;
 
     FileBrowser(Mode mode, std::string title = {}, std::string widget_id = {})
         : Dialog(title.empty() ? default_title(mode) : std::move(title),
@@ -502,6 +507,7 @@ public:
         pane_ = &content().add<ListPane>();
         list_ = &pane_->add<ListView>();
         list_->on_select([this](size_t i) { entry_selected(long(i)); });
+        list_->on_selection_change([this](const std::vector<size_t>&) { selection_changed(); });
         list_->on_activate([this](size_t i) { entry_activated(long(i)); });
         name_ = &content().add<TextField>();
         name_->set_placeholder("file name");
@@ -541,6 +547,27 @@ public:
         return *this;
     }
     bool show_hidden() const { return show_hidden_; }
+    // Open mode only: pick several files at once (see selections()).
+    FileBrowser& set_multiple(bool on) {
+        multiple_ = on && mode_ == Mode::Open;
+        list_->set_multi_select(multiple_);
+        return *this;
+    }
+    bool multiple() const { return multiple_; }
+    // Every chosen path: the files named in the name field (several, quoted,
+    // with set_multiple), or the one selection(). Empty when nothing is
+    // chosen; Folder mode: always the one folder.
+    std::vector<std::string> selections() const {
+        std::vector<std::string> out;
+        if (mode_ == Mode::Folder) {
+            out.push_back(selection());
+            return out;
+        }
+        sync_from_list();
+        for (const std::string& n : field_names())
+            out.push_back((path_ / n).lexically_normal().string());
+        return out;
+    }
     // The selected file (path + name field); empty when nothing is chosen.
     // A file selected via list().set_selected() counts as chosen.
     // Folder mode: the selected folder, or the folder being shown when none
@@ -554,13 +581,18 @@ public:
             }
             return path_.string();
         }
-        sync_from_list();
-        if (name_->text().empty()) return {};
-        return (path_ / name_->text()).lexically_normal().string();
+        std::vector<std::string> all = selections();
+        return all.empty() ? std::string{} : all.front();
     }
     Mode mode() const { return mode_; }
+    // The pick, once per commit. With set_multiple, on_pick gets the first
+    // path and on_pick_many all of them (both fire when both are set).
     FileBrowser& on_pick(std::function<void(std::string)> f) {
         on_pick_ = std::move(f);
+        return *this;
+    }
+    FileBrowser& on_pick_many(std::function<void(std::vector<std::string>)> f) {
+        on_pick_many_ = std::move(f);
         return *this;
     }
     ListView& list() { return *list_; }
@@ -571,20 +603,14 @@ public:
     // nothing is chosen; a selected directory is entered instead.
     // Folder mode always picks (see selection()).
     bool commit() {
-        if (mode_ == Mode::Folder) {
-            std::string sel = selection();
-            if (on_pick_) on_pick_(sel);
-            request_close();
-            return true;
-        }
-        sync_from_list();
-        if (name_->text().empty()) {
+        std::vector<std::string> picks = selections();
+        if (picks.empty()) {
             long i = list_->selected();
             if (i >= 0 && size_t(i) < entries_.size() && is_dir_[size_t(i)]) enter(size_t(i));
             return false;
         }
-        std::string sel = selection();
-        if (on_pick_) on_pick_(sel);
+        if (on_pick_many_) on_pick_many_(picks);
+        if (on_pick_) on_pick_(picks.front());
         request_close();
         return true;
     }
@@ -692,6 +718,8 @@ private:
         }
         list_->set_items(entries_).set_selected(-1);
         synced_sel_ = -1;
+        synced_rows_.clear();
+        field_from_list_ = false;
         pane_->scroll_to_top();
         path_label_->set_text(path_.string());
     }
@@ -700,8 +728,50 @@ private:
     void entry_selected(long i) {
         synced_sel_ = i;
         if (mode_ == Mode::Folder) return; // no name field
+        if (multiple_) return;             // see selection_changed
         if (i < 0 || size_t(i) >= entries_.size() || is_dir_[size_t(i)]) return;
         name_->set_text(entries_[size_t(i)]);
+    }
+    // Multi-select: the selected files fill the name field (quoted when
+    // more than one); a selection of only folders leaves it alone.
+    void selection_changed() const {
+        if (!multiple_) return;
+        std::vector<size_t> rows = list_->selection();
+        synced_rows_ = rows;
+        std::vector<std::string> names;
+        for (size_t r : rows)
+            if (r < entries_.size() && !is_dir_[r]) names.push_back(entries_[r]);
+        if (names.empty()) {
+            // Deselected down to no files: drop the names the list put
+            // there (a typed name stays, as in single-select).
+            if (field_from_list_) name_->set_text("");
+            field_from_list_ = false;
+            return;
+        }
+        std::string text;
+        if (names.size() == 1) text = names.front();
+        else
+            for (const auto& n : names) text += (text.empty() ? "\"" : " \"") + n + "\"";
+        name_->set_text(text);
+        field_from_list_ = true;
+    }
+    // File names in the name field: one name, or (multi-select) several
+    // quoted ones. Unquoted text is a single name.
+    std::vector<std::string> field_names() const {
+        const std::string& t = name_->text();
+        std::vector<std::string> out;
+        if (multiple_ && t.find('"') != std::string::npos) {
+            size_t p = 0;
+            while ((p = t.find('"', p)) != std::string::npos) {
+                size_t q = t.find('"', p + 1);
+                if (q == std::string::npos) break;
+                if (q > p + 1) out.push_back(t.substr(p + 1, q - p - 1));
+                p = q + 1;
+            }
+        } else if (!t.empty()) {
+            out.push_back(t);
+        }
+        return out;
     }
     // Double-click: enter a directory, pick a file.
     void entry_activated(long i) {
@@ -709,7 +779,7 @@ private:
         if (is_dir_[size_t(i)]) {
             enter(size_t(i));
         } else {
-            entry_selected(i);
+            name_->set_text(entries_[size_t(i)]); // the file double-clicked
             commit();
         }
     }
@@ -723,6 +793,11 @@ private:
     // directly (set_selected does not fire on_select).
     void sync_from_list() const {
         if (mode_ == Mode::Folder) return;
+        if (multiple_) {
+            if (list_->selection() != synced_rows_)
+                selection_changed();
+            return;
+        }
         long i = list_->selected();
         if (i == synced_sel_) return;
         synced_sel_ = i;
@@ -741,9 +816,64 @@ private:
     std::vector<bool> is_dir_;
     std::vector<std::string> filters_;
     bool show_hidden_ = false;
+    bool multiple_ = false;
     mutable long synced_sel_ = -1;
+    mutable std::vector<size_t> synced_rows_; // multi-select: rows last shown
+    mutable bool field_from_list_ = false;    // multi-select: field holds list names
     std::function<void(std::string)> on_pick_;
+    std::function<void(std::vector<std::string>)> on_pick_many_;
 };
+
+// ---------------------------------------------------------------------------
+// show_file_dialog - ask the user for files or a folder (the options and
+// result are in core/file_dialog.hpp).
+//
+// With a host chooser installed (Context::set_file_dialog_host - the SDL3
+// and GLFW backends' attach_services do this), the request runs at the
+// start of the next tick, outside event handling, since a native chooser
+// may block until it closes. Without one, or when the host declines (say,
+// no chooser program on Linux), a modal FileBrowser opens with the same
+// options: at once without a host, at that tick otherwise.
+//
+// `done` runs once, on the UI thread: with the chosen paths, or with none
+// when the user cancels. (Tearing the Context down with a chooser open
+// drops it uncalled.) Returns the FileBrowser when one opened at once - a
+// handle for tests and scripted UIs - else nullptr.
+// ---------------------------------------------------------------------------
+inline FileBrowser& open_file_browser(Context& ctx, const FileDialogOptions& o,
+                                      FileDialogDone done) {
+    auto fb = std::make_unique<FileBrowser>(o.mode, o.title);
+    fb->set_modal(true);
+    if (!o.start_dir.empty()) fb->set_path(o.start_dir);
+    std::vector<std::string> globs;
+    for (const auto& f : o.filters) globs.insert(globs.end(), f.patterns.begin(), f.patterns.end());
+    if (!globs.empty()) fb->set_filters(std::move(globs));
+    fb->set_multiple(o.multiple);
+    if (o.mode == FileDialogMode::Save && !o.default_name.empty())
+        fb->name_field().set_text(o.default_name);
+    // A pick closes the browser too: whichever comes first answers.
+    auto pending = std::make_shared<FileDialogDone>(std::move(done));
+    auto answer = [pending](std::vector<std::string> paths) {
+        if (!*pending) return;
+        FileDialogDone d = std::move(*pending);
+        *pending = nullptr;
+        d(std::move(paths));
+    };
+    fb->on_pick_many(answer);
+    fb->on_close([answer] { answer({}); });
+    FileBrowser& ref = *fb;
+    ctx.open_dialog(std::move(fb));
+    return ref;
+}
+
+inline FileBrowser* show_file_dialog(Context& ctx, FileDialogOptions o, FileDialogDone done) {
+    if (!done) done = [](std::vector<std::string>) {};
+    if (!ctx.file_dialog_host()) return &open_file_browser(ctx, o, std::move(done));
+    ctx.post([&ctx, o = std::move(o), done = std::move(done)]() mutable {
+        if (!ctx.start_host_file_dialog(o, done)) open_file_browser(ctx, o, std::move(done));
+    });
+    return nullptr;
+}
 
 // ---------------------------------------------------------------------------
 // Toast - transient corner notice. Pushed owned via Context::push_toast:

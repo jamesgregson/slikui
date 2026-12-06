@@ -723,14 +723,16 @@ static void build_ui(Context& ctx, UI& ui) {
         demo.say("dialog 'About' opened");
     };
     ui.open_file_dialog = [&ui, &ctx, &demo] {
-        auto browser = std::make_unique<FileBrowser>(FileBrowser::Mode::Open);
-        FileBrowser& fb = *browser; // capture BEFORE releasing ownership
-        ui.file_dialog = &fb;       // valid until closed (smoke clicks its X)
-        fb.on_pick([&demo](std::string path) {
-            demo.say("file -> " + path, LogView::Level::Success);
-        });
-        fb.on_close([&demo] { demo.say("dialog 'Open' closed"); });
-        ctx.open_dialog(std::move(browser));
+        // The system chooser when win.attach installed one; slikui's
+        // FileBrowser otherwise. Smoke mode has no host, so the browser
+        // opens here and is returned - valid until closed (smoke clicks
+        // its X).
+        ui.file_dialog = show_file_dialog(
+            ctx, {.mode = FileDialogMode::Open, .multiple = true},
+            [&demo](std::vector<std::string> paths) {
+                for (const auto& p : paths) demo.say("file -> " + p, LogView::Level::Success);
+                demo.say("dialog 'Open' closed");
+            });
         demo.say("dialog 'Open' opened (navigate, pick a file)");
     };
     ui.save = [&demo] {
@@ -921,6 +923,7 @@ int main(int argc, char** argv) {
     if (!sink.init()) return 1;
 
     Context ctx(sink);
+    win.attach(ctx); // clipboard, cursor shapes, the system file chooser
     ctx.load_font_file(find_system_font());
 
     UI ui;

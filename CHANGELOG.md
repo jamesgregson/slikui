@@ -1,5 +1,94 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`show_file_dialog(ctx, options, done)`**: one call to ask for files or a
+  folder. It uses the host's native chooser when one is installed
+  (`Context::set_file_dialog_host`), and a modal `FileBrowser` otherwise.
+  `FileDialogOptions` covers mode (`Open`, `Save`, `Folder`), title, start
+  folder, a suggested Save name, named filters (`FileFilter`) and multiple
+  selection. `done` gets the paths on the UI thread, or none on cancel.
+- **Native file chooser on SDL3.** `sdl::attach_services` installs SDL's
+  chooser (`sdl::file_dialog_host`), so `show_file_dialog` opens the system
+  dialog. The new overload `attach_services(ctx, window)` makes it modal to
+  the window; `SdlWindow::attach` uses it. Define
+  `SLIKUI_NO_NATIVE_FILE_DIALOGS` to keep the `FileBrowser`.
+- `filter_extensions(FileFilter)`: the extensions a filter's globs name, for
+  choosers that filter by extension.
+- **`slikui/platform/native_file_dialog.hpp`**: the system file chooser
+  without SDL. `native::file_dialog_host(parent)` returns a host for
+  `Context::set_file_dialog_host`:
+  - Windows: `IFileOpenDialog` / `IFileSaveDialog`. COM is loaded at run
+    time, so there is nothing extra to link.
+  - macOS: `NSOpenPanel` / `NSSavePanel` through the Objective-C runtime.
+  - Linux: zenity, or kdialog on KDE, run on a background thread. When
+    neither is installed, `show_file_dialog` opens the `FileBrowser`.
+- **Native file chooser on GLFW.** `glfw::attach_services` (and
+  `GlfwWindow::attach`) installs it, kept over the window on Windows and
+  macOS. Each answer calls `glfwPostEmptyEvent()` to wake
+  `glfwWaitEvents()`. `glfw::file_dialog_host(window)` builds the host on
+  its own.
+- **Python**: `slikui.show_file_dialog(ctx, done, *, mode, title, start_dir,
+  default_name, filters, multiple)`. Filters are `FileFilter` objects or
+  `(name, [globs])` pairs. Also new: `FileDialogMode` (an alias of
+  `FileBrowser.Mode`), `FileFilter`, `FileDialogOptions`,
+  `filter_extensions`, `Context.post`, `Context.set_file_dialog_host`,
+  `Context.use_native_file_dialogs(parent=0)`, `Context.host_dialog_open`,
+  the `ListView` multi-select API and `FileBrowser.set_multiple` /
+  `selections` / `on_pick_many`. `glfw_input.attach_services` and
+  `sdl_input.attach_services` install the native chooser; pass
+  `native_file_dialogs=False` to opt out.
+- `Context::post(fn)`: run a function on the UI thread at the start of the
+  next `tick()`. Safe to call from any thread. If `fn` throws, the
+  exception leaves `tick()` and the functions queued after it run at the
+  next tick.
+- `Context::set_file_dialog_host`, `host_dialog_open()` and
+  `start_host_file_dialog` for backends that provide a native chooser.
+  While one is open, the app gets no input apart from resizes and focus
+  loss.
+- **`ListView` multi-select**: `set_multi_select(true)`. Ctrl/Cmd-click
+  toggles a row, Shift-click selects a range, Shift with the move keys
+  extends it, and Ctrl/Cmd+A selects every row. `selection()`,
+  `set_selection(rows)`, `is_selected(row)` and
+  `on_selection_change(void(std::vector<size_t>))`, which fires in
+  single-select mode too.
+- **`FileBrowser` multiple files**: `set_multiple(true)` (Open mode) picks
+  several files. The name field lists them quoted (`"a.png" "b.png"`).
+  `selections()` and `on_pick_many(void(std::vector<std::string>))`;
+  `on_pick` still fires, with the first path.
+
+### Changed
+
+- Apps that call `attach_services` (GLFW or SDL3, C++ or Python) or
+  `GlfwWindow::attach` / `SdlWindow::attach` now get the system file chooser
+  from `show_file_dialog`. Code that opens a `FileBrowser` directly is
+  unaffected.
+- On Windows, including the GLFW backend now includes `<windows.h>` (with
+  `NOMINMAX` and `WIN32_LEAN_AND_MEAN`). Define
+  `SLIKUI_NO_NATIVE_FILE_DIALOGS` to leave it out.
+- The showcase's File > Open... (C++ and Python) uses `show_file_dialog`
+  with multiple selection, so it shows the system chooser. The C++ showcase
+  now calls `win.attach`, so it also gets the system clipboard and cursor
+  shapes, as the Python one already did.
+- `FileBrowser::Mode` is now an alias of `slikui::FileDialogMode`. Code
+  that names `FileBrowser::Mode::Open` (and so on) is unaffected.
+
+### Fixed
+
+- **`Dropdown` lists scroll.** A popup with many items ran off the window
+  and the rows past the edge could not be reached. The list now shows up to
+  12 rows (`Dropdown::set_max_visible_items`) and scrolls past that, or
+  sooner if the window is shorter. It opens with the selected row in view.
+  The popup uses the new `ScrollArea::set_fit_content(max_height)`, which
+  sizes a `ScrollArea` to its content, up to a maximum height.
+- `dist/slikui.hpp` did not compile on Windows: it includes the OpenGL
+  backend, which stopped with an `#error` there. `opengl.hpp` now compiles
+  to nothing on Windows (`OpenglSink` was never supported there, since
+  Windows' system GL is 1.1). `SLIKUI_HAS_OPENGL` is defined where
+  `OpenglSink` exists.
+
 ## 0.7.0
 
 ### Added

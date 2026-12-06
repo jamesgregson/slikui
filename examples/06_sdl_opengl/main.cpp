@@ -39,7 +39,7 @@ int main() {
     slikui::opengl::OpenglSink sink;
     if (!sink.init()) return 1;
     slikui::Context ctx(sink);
-    win.attach(ctx); // clipboard + cursor shapes
+    win.attach(ctx); // clipboard, cursor shapes, native file chooser
     if (!ctx.load_font_file(slikui::find_system_font()))
         ctx.load_font_memory(slikui::text::default_font_data(), slikui::text::default_font_size());
 
@@ -65,6 +65,19 @@ int main() {
         hue = 0.6f;
         brightness = 0.25f;
         slider.set_value(brightness, false);
+    });
+    // SDL's native chooser (attach installed it); several files allowed.
+    auto& picked = panel.add<slikui::Label>("no files chosen");
+    panel.add<slikui::Button>("Open...").on_click([&] {
+        slikui::show_file_dialog(ctx,
+            {.mode = slikui::FileDialogMode::Open,
+             .filters = {{"Images", {"*.png", "*.jpg"}}, {"All files", {"*"}}},
+             .multiple = true},
+            [&picked](std::vector<std::string> paths) {
+                picked.set_text(paths.empty() ? "cancelled"
+                                : paths.size() == 1 ? paths[0]
+                                : std::to_string(paths.size()) + " files chosen");
+            });
     });
 
     auto last = std::chrono::steady_clock::now();

@@ -27,7 +27,8 @@ imports glfw (it is loaded on first use). Three levels, pick one:
 3. The ``--window`` mode of the shipped examples (slikui/examples/_window.py)
    creates a window and uses GlfwInput.
 
-``attach_services(ctx, win)`` wires the system clipboard and cursor shapes.
+``attach_services(ctx, win)`` wires the system clipboard, cursor shapes and
+the system file chooser (used by ``slikui.show_file_dialog``).
 
 Coordinates: positions are GLFW cursor coordinates (window points, the
 logical space Context lays out in); ``framebuffer_size_event`` carries pixels.
@@ -173,8 +174,13 @@ def focus_event(focused):
 _CURSOR_SHAPES = None
 
 
-def attach_services(ctx, window):
-    """System clipboard + cursor shapes for `window` on `ctx` (a Context)."""
+def attach_services(ctx, window, native_file_dialogs=True):
+    """System clipboard, cursor shapes and file chooser for `window` on `ctx`.
+
+    The chooser is the system's (Context.use_native_file_dialogs), kept over
+    `window` on Windows and macOS. Pass native_file_dialogs=False to keep
+    slikui's own FileBrowser.
+    """
     global _CURSOR_SHAPES
     glfw = _g()
     if _CURSOR_SHAPES is None:
@@ -202,6 +208,23 @@ def attach_services(ctx, window):
     ctx.set_cursor_host(on_cursor_shape)
     ctx.set_clipboard_source(clipboard_text)
     ctx.set_clipboard_sink(lambda text: glfw.set_clipboard_string(None, text))
+    if native_file_dialogs:
+        ctx.use_native_file_dialogs(_native_window(glfw, window))
+
+
+def _native_window(glfw, window):
+    """The HWND / NSWindow* behind `window` as an int (0 when unknown)."""
+    for name in ("get_win32_window", "get_cocoa_window"):
+        get = getattr(glfw, name, None)
+        if get is None:
+            continue
+        try:
+            handle = get(window)
+        except Exception:  # not this platform's GLFW
+            continue
+        if handle:
+            return int(handle)
+    return 0
 
 
 # -- GlfwInput -------------------------------------------------------------------------

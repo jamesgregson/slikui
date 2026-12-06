@@ -150,6 +150,60 @@ for `Spinner`s or scale indicators.
 
 ![statusbar](../images/statusbar.png)
 
+## show_file_dialog
+
+The simplest way to ask for a file or folder. It uses the host's native
+chooser when the backend installed one (`Context::set_file_dialog_host`),
+and a modal `FileBrowser` otherwise. Either way `done` runs once, on the UI
+thread, with the chosen paths, or with none when the user cancels.
+
+=== "C++"
+
+    ```cpp
+    slikui::show_file_dialog(ctx,
+        {.mode = slikui::FileDialogMode::Open,
+         .filters = {{"Images", {"*.png", "*.jpg"}}},
+         .multiple = true},
+        [](std::vector<std::string> paths) {
+            for (auto& p : paths) load_file(p);
+        });
+    ```
+
+=== "Python"
+
+    ```python
+    def done(paths):
+        for p in paths:
+            load_file(p)
+
+    slikui.show_file_dialog(ui.ctx, done, mode=slikui.FileDialogMode.Open,
+                            filters=[("Images", ["*.png", "*.jpg"])],
+                            multiple=True)
+    ```
+
+A native chooser runs at the start of the next `tick()`, outside event
+handling, because it may block until the user closes it. While it is open
+the app gets no input. `show_file_dialog` returns the `FileBrowser` when it
+opened one at once (no host), else `nullptr`.
+
+| `FileDialogOptions` field | Meaning |
+|-----|-----------|
+| `mode` | `FileDialogMode::Open`, `Save` or `Folder` |
+| `title` | window title; empty: the chooser's default |
+| `start_dir` | folder to start in; empty: the chooser's default |
+| `default_name` | Save: the suggested file name |
+| `filters` | `std::vector<FileFilter>`, each `{name, {globs...}}`; empty: every file. Native choosers filter by extension, so prefer `*.ext` patterns |
+| `multiple` | Open: allow several files |
+
+The GLFW and SDL backends' `attach_services` install the system chooser
+(see [Native file chooser](../guide/backends.md#native-file-chooser)).
+`ctx.use_native_file_dialogs()` does the same by hand. A backend can provide
+its own chooser with `ctx.set_file_dialog_host(host)`, where
+`host` is `bool(const FileDialogOptions&, FileDialogDone done)`. Return
+`false` to decline (slikui opens a `FileBrowser`), or `true` and call `done`
+once, from any thread. A `done` destroyed without being called counts as a
+cancel.
+
 ## FileBrowser
 
 Lists real directories for Open/Save flows. `set_path` starts it somewhere;
@@ -162,6 +216,10 @@ window, so the buttons stay reachable in big folders.
 no name field, and the button reads **Choose**. Double-clicking a folder still
 enters it. Choose picks the selected folder, or the folder being shown when
 nothing (or `..`) is selected, so it always picks something.
+
+`set_multiple(true)` lets Open pick several files with Ctrl/Cmd-click and
+Shift-click. The name field then lists them quoted (`"a.png" "b.png"`), and
+`on_pick_many` receives every path.
 
 === "C++"
 
@@ -187,9 +245,12 @@ nothing (or `..`) is selected, so it always picks something.
 | `set_filters` | `(std::vector<std::string>)` - globs (`*`, `?`, case-insensitive) a file must match one of; empty = all. Folders always show |
 | `set_show_hidden` | `(bool)` - dotfiles are hidden by default |
 | `selection` | `() -> std::string` - chosen file, `""` if none; follows `list().set_selected(i)` too. Folder mode: the chosen folder (never empty) |
+| `set_multiple` / `multiple` | `(bool)` / `() -> bool` - Open mode only: pick several files |
+| `selections` | `() -> std::vector<std::string>` - every chosen path; `selection()` is the first |
 | `commit` | `() -> bool` - pick the selection, as the Open/Save/Choose button does |
 | `mode` | `() -> Mode` - `Open`, `Save` or `Folder` |
-| `on_pick` | `(std::function<void(std::string)>)` |
+| `on_pick` | `(std::function<void(std::string)>)` - with `set_multiple`, the first path |
+| `on_pick_many` | `(std::function<void(std::vector<std::string>)>)` |
 | `list` / `list_scroll` / `name_field` / `open_button` | the parts |
 
 ## ImageView and CompareView

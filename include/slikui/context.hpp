@@ -8,6 +8,7 @@
 //   }
 #pragma once
 
+#include "slikui/core/file_dialog.hpp"
 #include "slikui/layout/layout.hpp"
 #include "slikui/render/sink.hpp"
 #include "slikui/style/theme.hpp"
@@ -17,8 +18,12 @@
 #include "slikui/widgets/widget.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <functional>
+#include <iterator>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -163,6 +168,82 @@ public:
         if (clipboard_sink_) clipboard_sink_(std::move(text));
     }
 
+    // --- posted work ---
+    //
+    // Runs `f` on the UI thread at the start of the next tick(), outside
+    // event handling. Safe to call from any thread (e.g. a native dialog's
+    // completion callback). Work posted while the queue runs runs in the
+    // same tick, up to a few rounds; the rest waits for the next tick. If
+    // `f` throws, the exception leaves tick() and the work queued after it
+    // runs at the next tick.
+    void post(std::function<void()> f) {
+        std::lock_guard<std::mutex> lock(posted_->mutex);
+        posted_->items.push_back(std::move(f));
+    }
+
+    // --- file choosers (host-provided) ---
+    //
+    // The host's native file chooser (see core/file_dialog.hpp). The SDL3
+    // and GLFW backends install one in attach_services; without one,
+    // show_file_dialog (widgets/shells.hpp) uses the in-UI FileBrowser.
+    Context& set_file_dialog_host(FileDialogHost f) {
+        file_dialog_host_ = std::move(f);
+        return *this;
+    }
+    const FileDialogHost& file_dialog_host() const { return file_dialog_host_; }
+    // True while a host file chooser is open. The app's input is blocked
+    // meanwhile (as under a modal dialog): the chooser owns the user.
+    bool host_dialog_open() const { return host_dialogs_open_ > 0; }
+
+    // Hands a request to the host chooser: false when there is no host or
+    // it declines (nothing else happens then). On acceptance the app's
+    // input state is reset (the chooser takes the pointer and keyboard) and
+    // input stays blocked until the result reaches `done`, on the UI thread
+    // during a later tick(). Call it outside event handling - it may block
+    // until the user closes the chooser. show_file_dialog does all this.
+    bool start_host_file_dialog(const FileDialogOptions& o, const FileDialogDone& done) {
+        if (!file_dialog_host_) return false;
+        const std::uint64_t id = ++host_dialog_seq_;
+        host_dialog_done_.push_back({id, done});
+        // The host's callback carries only the id and a weak queue
+        // reference: it may run on another thread, or after this Context
+        // is gone. The app's callback stays here, on the UI thread.
+        struct Token {
+            std::weak_ptr<PostQueue> queue;
+            Context* ctx;
+            std::uint64_t id;
+            std::atomic<bool> fired{false};
+            void deliver(std::vector<std::string> paths) {
+                if (fired.exchange(true)) return; // exactly once
+                if (auto q = queue.lock()) {
+                    std::lock_guard<std::mutex> lock(q->mutex);
+                    q->items.push_back([c = ctx, i = id, p = std::move(paths)]() mutable {
+                        c->finish_host_dialog(i, std::move(p));
+                    });
+                }
+            }
+            ~Token() { deliver({}); } // dropped uncalled: a cancel
+        };
+        auto token = std::make_shared<Token>();
+        token->queue = posted_;
+        token->ctx = this;
+        token->id = id;
+        bool accepted = file_dialog_host_(
+            o, [token](std::vector<std::string> paths) { token->deliver(std::move(paths)); });
+        if (!accepted) {
+            token->fired = true; // no cancel for a declined request
+            host_dialog_done_.pop_back();
+            return false;
+        }
+        ++host_dialogs_open_;
+        // The chooser took the pointer and keyboard: releases and key-ups
+        // will not come back here.
+        Event lost{};
+        lost.type = Event::Type::FocusLost;
+        handle(lost);
+        return true;
+    }
+
     // --- tree ---
 
     template <class T, class... Args>
@@ -202,6 +283,12 @@ public:
         menu_bar_ = menu_return_ = nullptr;
         popups_.clear();  // popup widgets may hold callbacks
         dialogs_.clear(); // dialog entries (owned dialogs move to closing_)
+        host_dialog_done_.clear(); // app callbacks of open host choosers
+        host_dialogs_open_ = 0;
+        {
+            std::lock_guard<std::mutex> lock(posted_->mutex);
+            posted_->items.clear(); // posted closures may hold callbacks
+        }
         toasts_.clear();  // owned toast widgets
         root_.reset();    // the tree itself
         flush_closing();  // widgets deferred by close_popups()
@@ -280,6 +367,7 @@ public:
     // --- frame ---
 
     void tick(Time t) {
+        if (busy_ == 0) run_posted();
         {
             Busy busy(*this);
             tick_pass(t);
@@ -580,7 +668,7 @@ public:
     // is not mouse_transparent() lies under `pos`. Pure layout (Column, Row,
     // Spacer) lets the pointer through to the scene.
     bool wants_mouse(Vec2 pos) {
-        if (mouse_capture_ || topmost_modal()) return true;
+        if (mouse_capture_ || topmost_modal() || host_dialog_open()) return true;
         for (Widget* t : press_target_)
             if (t) return true;
         for (auto& d : dialogs_)
@@ -595,7 +683,9 @@ public:
 
     // True when the UI should get key events: a widget has keyboard focus
     // (text field, slider, ...) or a modal dialog is open.
-    bool wants_keyboard() const { return focused_ != nullptr || topmost_modal() != nullptr; }
+    bool wants_keyboard() const {
+        return focused_ != nullptr || topmost_modal() != nullptr || host_dialog_open();
+    }
 
     // --- mouse capture ---
 
@@ -681,6 +771,43 @@ private:
     // Marks "inside an operation": focus notifications queue until the
     // outermost Busy closes, then flush. Keeps widget callbacks from running
     // while a Context loop (popups, dialogs, tick) is mid-iteration.
+    struct PostQueue {
+        std::mutex mutex;
+        std::vector<std::function<void()>> items;
+    };
+    void run_posted() {
+        for (int round = 0; round < 4; ++round) {
+            std::vector<std::function<void()>> batch;
+            {
+                std::lock_guard<std::mutex> lock(posted_->mutex);
+                batch.swap(posted_->items);
+            }
+            if (batch.empty()) return;
+            for (size_t i = 0; i < batch.size(); ++i) {
+                try {
+                    batch[i]();
+                } catch (...) {
+                    // Keep the rest for the next tick, ahead of anything
+                    // posted since, then let the caller see the error.
+                    std::lock_guard<std::mutex> lock(posted_->mutex);
+                    posted_->items.insert(posted_->items.begin(),
+                                          std::make_move_iterator(batch.begin() + long(i) + 1),
+                                          std::make_move_iterator(batch.end()));
+                    throw;
+                }
+            }
+        }
+    }
+    void finish_host_dialog(std::uint64_t id, std::vector<std::string> paths) {
+        auto it = std::find_if(host_dialog_done_.begin(), host_dialog_done_.end(),
+                               [id](const auto& d) { return d.first == id; });
+        if (it == host_dialog_done_.end()) return; // dropped by clear_tree
+        FileDialogDone done = std::move(it->second);
+        host_dialog_done_.erase(it);
+        if (host_dialogs_open_ > 0) --host_dialogs_open_;
+        if (done) done(std::move(paths));
+    }
+
     struct Busy {
         Context& c;
         explicit Busy(Context& ctx) : c(ctx) { ++c.busy_; }
@@ -1157,6 +1284,13 @@ private:
     std::function<std::string()> clipboard_source_;
     std::function<void(std::string)> clipboard_sink_;
 
+    // posted work (see post) and host file choosers in flight
+    std::shared_ptr<PostQueue> posted_ = std::make_shared<PostQueue>();
+    FileDialogHost file_dialog_host_;
+    std::vector<std::pair<std::uint64_t, FileDialogDone>> host_dialog_done_;
+    std::uint64_t host_dialog_seq_ = 0;
+    int host_dialogs_open_ = 0;
+
     // global accelerators (see add_shortcut)
     std::vector<Shortcut> shortcuts_;
 
@@ -1286,6 +1420,10 @@ inline Widget& show_tooltip_for(Context& ctx, const std::string& text, Vec2 pos)
 
 inline void Context::handle_event(const Event& e) {
     using T = Event::Type;
+
+    // A host file chooser is open: it owns the user, so the app's input
+    // stays out (resizes and focus loss still apply).
+    if (host_dialog_open() && e.type != T::FrameResize && e.type != T::FocusLost) return;
 
     switch (e.type) {
     case T::FrameResize:

@@ -25,6 +25,7 @@
 #include <nanobind/trampoline.h>
 #include <nanobind/stl/function.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/string_view.h>
 #include <nanobind/stl/variant.h>
@@ -32,6 +33,7 @@
 
 #include <slikui/slikui.hpp>
 #include <slikui/backends/software/software.hpp>
+#include <slikui/platform/native_file_dialog.hpp>
 #include <slikui/text/default_font.hpp>
 #include <slikui/text/system_fonts.hpp>
 #include <slikui/version.hpp>
@@ -1334,6 +1336,30 @@ NB_MODULE(_slikui, m) {
     // Context
     // ------------------------------------------------------------------ //
 
+    // File chooser requests (core/file_dialog.hpp). FileDialogMode is bound
+    // as FileBrowser.Mode (the same C++ type); slikui/__init__.py aliases it.
+    nb::class_<FileFilter>(m, "FileFilter")
+        .def(nb::init<>())
+        .def("__init__",
+             [](FileFilter* f, std::string name, std::vector<std::string> patterns) {
+                 new (f) FileFilter{std::move(name), std::move(patterns)};
+             },
+             nb::arg("name"), nb::arg("patterns"))
+        .def_rw("name", &FileFilter::name)
+        .def_rw("patterns", &FileFilter::patterns,
+                "Globs (`*`, `?`, case-insensitive), e.g. ['*.png', '*.jpg'].");
+    nb::class_<FileDialogOptions>(m, "FileDialogOptions")
+        .def(nb::init<>())
+        .def_rw("mode", &FileDialogOptions::mode)
+        .def_rw("title", &FileDialogOptions::title)
+        .def_rw("start_dir", &FileDialogOptions::start_dir)
+        .def_rw("default_name", &FileDialogOptions::default_name)
+        .def_rw("filters", &FileDialogOptions::filters)
+        .def_rw("multiple", &FileDialogOptions::multiple);
+    m.def("filter_extensions", &filter_extensions, nb::arg("filter"),
+          "The extensions a filter's globs name ('*.png' -> 'png'); ['*'] "
+          "when a pattern has none (every file).");
+
     nb::class_<Context>(m, "Context")
         .def(nb::init<IRenderSink&>(), nb::arg("sink"), nb::keep_alive<0, 1>())
         .def("set_frame_size",
@@ -1484,6 +1510,40 @@ NB_MODULE(_slikui, m) {
                  return c.set_clipboard_sink(std::move(f));
              },
              nb::arg("sink"), nb::rv_policy::reference)
+        .def("post",
+             [](Context& c, std::function<void()> fn) { c.post(std::move(fn)); },
+             nb::arg("fn"),
+             "Run fn on the UI thread at the start of the next tick. Safe to "
+             "call from any thread.")
+        .def("set_file_dialog_host",
+             [](Context& c, std::function<bool(FileDialogOptions, FileDialogDone)> fn) -> Context& {
+                 if (!fn) return c.set_file_dialog_host({});
+                 return c.set_file_dialog_host(
+                     [fn](const FileDialogOptions& o, FileDialogDone done) {
+                         return fn(o, std::move(done)); // o copied: Python may keep it
+                     });
+             },
+             nb::arg("host").none(), nb::rv_policy::reference,
+             "A host file chooser for show_file_dialog: host(options, done) -> "
+             "bool. Return False to decline (the FileBrowser opens), or True "
+             "and call done(paths) once, from any thread ([] = cancelled). "
+             "None removes it.")
+        .def("use_native_file_dialogs",
+             [](Context& c, std::uintptr_t parent) {
+                 FileDialogHost host = native::file_dialog_host(reinterpret_cast<void*>(parent));
+                 bool ok = bool(host);
+                 c.set_file_dialog_host(std::move(host));
+                 return ok;
+             },
+             nb::arg("parent") = 0,
+             "Use the system file chooser for show_file_dialog (Windows "
+             "IFileDialog, macOS NSOpenPanel, zenity/kdialog on Linux). "
+             "parent: the native window handle to keep it over (HWND, "
+             "NSWindow*), or 0. False when this platform has none. The GLFW "
+             "and SDL attach_services call this.")
+        .def_prop_ro("host_dialog_open", &Context::host_dialog_open,
+                     "True while a host file chooser is open; app input is "
+                     "blocked meanwhile.")
         .def("close_popups", &Context::close_popups)
         .def("clear_tree", &Context::clear_tree)
         .def("wants_mouse",
@@ -2248,6 +2308,11 @@ NB_MODULE(_slikui, m) {
                nb::arg("right"), nb::rv_policy::reference,
                "Viewport edge -> content spacing (default 2, 2); the scrollbar "
                "gutter is added on the right while scrolling.")
+        .def("set_fit_content", &ScrollArea::set_fit_content, nb::arg("max_height"),
+             nb::rv_policy::reference,
+             "Size to the content (up to max_height logical px; taller content "
+             "scrolls) instead of hint_w / hint_h. 0 uses the hints.")
+        .def_prop_ro("fit_content", &ScrollArea::fit_content)
         .def_prop_ro("scroll_y", &ScrollArea::scroll_y)
         .def_prop_ro("max_scroll", &ScrollArea::max_scroll)
         .def("set_scroll_y", &ScrollArea::set_scroll_y, nb::arg("y"), nb::rv_policy::reference,
@@ -2266,6 +2331,19 @@ NB_MODULE(_slikui, m) {
     def_setter(listview, "on_select", &ListView::on_select);
     def_setter(listview, "on_activate", &ListView::on_activate);
     def_setter(listview, "set_single_click_activate", &ListView::set_single_click_activate);
+    def_setter(listview, "set_multi_select", &ListView::set_multi_select);
+    def_setter(listview, "on_selection_change", &ListView::on_selection_change);
+    listview.def("set_selection",
+                 [](ListView& l, std::vector<size_t> rows, bool fire) -> ListView& {
+                     return l.set_selection(rows, fire);
+                 },
+                 nb::arg("rows"), nb::arg("fire_callback") = false, nb::rv_policy::reference,
+                 "Replace the selected rows (one row without multi-select); "
+                 "the last becomes the lead.");
+    listview.def_prop_ro("multi_select", &ListView::multi_select);
+    listview.def_prop_ro("selection", &ListView::selection,
+                         "The selected rows, ascending.");
+    listview.def("is_selected", &ListView::is_selected, nb::arg("row"));
     listview.def_prop_ro("selected", &ListView::selected);
     listview.def("row_rect", &ListView::row_rect, nb::arg("index"),
                  "Absolute rect of item `index` (current layout); empty if out of range.");
@@ -2280,6 +2358,11 @@ NB_MODULE(_slikui, m) {
     def_setter(dropdown, "set_placeholder", &Dropdown::set_placeholder);
     def_fire_setter(dropdown, "set_selected", &Dropdown::set_selected);
     def_setter(dropdown, "on_select", &Dropdown::on_select);
+    dropdown.def("set_max_visible_items", &Dropdown::set_max_visible_items, nb::arg("n"),
+                 nb::rv_policy::reference,
+                 "Rows the popup shows before it scrolls (default 12; 0: as many "
+                 "as the window fits). Takes effect at the next open.");
+    dropdown.def_prop_ro("max_visible_items", &Dropdown::max_visible_items);
     dropdown.def_prop_ro("selected", &Dropdown::selected);
     dropdown.def_prop_ro("popup_list", &Dropdown::popup_list, nb::rv_policy::reference,
                          "The open popup's ListView, or None while closed.");
@@ -2485,6 +2568,8 @@ NB_MODULE(_slikui, m) {
     def_setter(filebrowser, "on_pick", &FileBrowser::on_pick);
     def_setter(filebrowser, "set_filters", &FileBrowser::set_filters);
     def_setter(filebrowser, "set_show_hidden", &FileBrowser::set_show_hidden);
+    def_setter(filebrowser, "set_multiple", &FileBrowser::set_multiple);
+    def_setter(filebrowser, "on_pick_many", &FileBrowser::on_pick_many);
     filebrowser.def(nb::init<FileBrowser::Mode, std::string, std::string>(),
                     nb::arg("mode"), nb::arg("title") = "", nb::arg("id") = "")
         .def("set_path",
@@ -2497,6 +2582,10 @@ NB_MODULE(_slikui, m) {
              [](FileBrowser& fb) { return fb.selection(); },
              "path()/selection(): current directory and the picked file ('' "
              "when nothing is chosen).")
+        .def("selections",
+             [](FileBrowser& fb) { return fb.selections(); },
+             "Every chosen path (several with set_multiple); [] when none.")
+        .def_prop_ro("multiple", &FileBrowser::multiple)
         .def_prop_ro("filters", [](FileBrowser& fb) { return fb.filters(); })
         .def_prop_ro("show_hidden", &FileBrowser::show_hidden)
         .def_prop_ro("mode", &FileBrowser::mode)
@@ -2514,6 +2603,39 @@ NB_MODULE(_slikui, m) {
         .def_prop_ro("open_button",
                      [](FileBrowser& fb) -> Button& { return fb.open_button(); },
                      nb::rv_policy::reference);
+
+    // show_file_dialog with keyword options; filters as FileFilter objects
+    // or (name, [globs]) pairs.
+    using FilterArg = std::variant<FileFilter, std::pair<std::string, std::vector<std::string>>>;
+    m.def("show_file_dialog",
+          [](Context& c, std::function<void(std::vector<std::string>)> done, FileDialogMode mode,
+             std::string title, std::string start_dir, std::string default_name,
+             std::vector<FilterArg> filters, bool multiple) -> FileBrowser* {
+              FileDialogOptions o;
+              o.mode = mode;
+              o.title = std::move(title);
+              o.start_dir = std::move(start_dir);
+              o.default_name = std::move(default_name);
+              o.multiple = multiple;
+              for (auto& f : filters) {
+                  if (auto* ff = std::get_if<FileFilter>(&f)) o.filters.push_back(std::move(*ff));
+                  else {
+                      auto& pr = std::get<1>(f);
+                      o.filters.push_back({std::move(pr.first), std::move(pr.second)});
+                  }
+              }
+              return show_file_dialog(c, std::move(o), std::move(done));
+          },
+          nb::arg("ctx"), nb::arg("done").none(), nb::kw_only(),
+          nb::arg("mode") = FileDialogMode::Open, nb::arg("title") = "",
+          nb::arg("start_dir") = "", nb::arg("default_name") = "",
+          nb::arg("filters") = std::vector<FilterArg>{}, nb::arg("multiple") = false,
+          nb::rv_policy::reference,
+          "Ask for files or a folder: the host's chooser when one is set "
+          "(Context.use_native_file_dialogs / attach_services), else a modal "
+          "FileBrowser. done(paths) runs once on the UI thread ([] = "
+          "cancelled). Returns the FileBrowser when one opened at once, else "
+          "None.");
 
     auto imageview = nb::class_<ImageView, Widget>(m, "ImageView");
     imageview.def(nb::init<std::string>(), nb::arg("id") = "")

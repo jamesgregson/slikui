@@ -48,6 +48,8 @@ CPP_EXTRAS = {
     "theme_presets", "apply_preset", "use_theme", "find_system_font",
     "shortcut_label", "find_system_font_face", "SystemFont", "paint_icon", "icon_name",
     "TextOpts", "TextAlign", "TextVAlign", "TextOverflow", "TextMetrics", "TextBlock",
+    "show_file_dialog", "FileDialogMode", "FileDialogOptions", "FileFilter",
+    "FileDialogDone", "FileDialogHost", "filter_extensions", "native",
 }
 
 # Python-side modules referenced by name in prose (not part of __all__)

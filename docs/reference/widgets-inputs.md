@@ -92,6 +92,7 @@ viewport heights change (including window resizes).
 | `remove(child)` / `clear_children()` | act on the content column |
 | `hint_w_` / `hint_h_` (Python `hint_w` / `hint_h`) | size hint; `set_expand()` to fill a Column instead |
 | `set_content_insets(left, right)` | viewport edge to content (default 2, 2); the bar gutter is added while scrolling |
+| `set_fit_content(max_height)` | size to the content instead of the hints: as tall as it up to `max_height`, then it scrolls (0, the default: use the hints) |
 
 The thumb sits 2 px from the ScrollArea's right edge. To put it at a pane's
 edge, give the pane no right padding (Python:

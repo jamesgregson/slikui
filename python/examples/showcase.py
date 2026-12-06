@@ -550,11 +550,17 @@ def build_ui(app, ui):
         demo.say("dialog 'About' opened")
 
     def open_file_dialog():
-        fb = slikui.FileBrowser(slikui.FileBrowser.Mode.Open)
-        ui.file_dialog = fb  # valid until closed (smoke clicks its X)
-        fb.on_pick(lambda path: demo.say("file -> " + path, OK))
-        fb.on_close(lambda: demo.say("dialog 'Open' closed"))
-        ctx.open_dialog(fb)
+        # The system chooser when attach_services installed one; slikui's
+        # FileBrowser otherwise. Smoke mode has no host, so the browser
+        # opens here and is returned - valid until closed (smoke clicks
+        # its X).
+        def done(paths):
+            for p in paths:
+                demo.say("file -> " + p, OK)
+            demo.say("dialog 'Open' closed")
+
+        ui.file_dialog = slikui.show_file_dialog(
+            ctx, done, mode=slikui.FileDialogMode.Open, multiple=True)
         demo.say("dialog 'Open' opened (navigate, pick a file)")
 
     def save():

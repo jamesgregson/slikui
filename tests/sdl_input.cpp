@@ -117,8 +117,29 @@ void mapping() {
 
 } // namespace
 
+// SDL's filter strings for show_file_dialog options (pure).
+void dialog_filters() {
+    FileDialogOptions o;
+    o.filters = {{"Images", {"*.png", "*.JPG", "*.png"}},
+                 {"Archives", {"*.tar.gz", "backup_*.zip"}},
+                 {"", {"*.txt"}},
+                 {"Anything", {"*.png", "Makefile"}}};
+    sdl::DialogFilters f;
+    sdl::build_dialog_filters(o, f);
+    EXPECT(f.list.size() == 4);
+    if (f.list.size() != 4) return;
+    EXPECT(std::string(f.list[0].name) == "Images");
+    EXPECT(std::string(f.list[0].pattern) == "png;JPG");
+    EXPECT(std::string(f.list[1].pattern) == "tar.gz;zip");
+    EXPECT(std::string(f.list[2].name) == "txt"); // unnamed: its pattern
+    EXPECT(std::string(f.list[3].pattern) == "*");
+    sdl::build_dialog_filters(FileDialogOptions{}, f);
+    EXPECT(f.list.empty());
+}
+
 int main() {
     mapping(); // pure: runs even without a video driver
+    dialog_filters();
 
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy"); // no GL, no display
     if (!SDL_Init(SDL_INIT_VIDEO)) {
@@ -193,6 +214,12 @@ int main() {
         in.dispatch(ctx);
         EXPECT(clicks == 1);
         EXPECT(ctx.wants_mouse(c));
+
+        // attach_services installs SDL's chooser for show_file_dialog. (Not
+        // opened here: it would be a real, blocking system dialog.)
+        EXPECT(!ctx.file_dialog_host());
+        sdl::attach_services(ctx, a);
+        EXPECT(bool(ctx.file_dialog_host()));
         ctx.clear_tree();
     }
     EXPECT(!SDL_TextInputActive(a)); // SdlInput stopped what it started

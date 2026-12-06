@@ -1177,6 +1177,70 @@ class Sink(IRenderSink):
     @property
     def texture_count(self) -> int: ...
 
+class FileFilter:
+    @overload
+    def __init__(self) -> None: ...
+
+    @overload
+    def __init__(self, name: str, patterns: Sequence[str]) -> None: ...
+
+    @property
+    def name(self) -> str: ...
+
+    @name.setter
+    def name(self, arg: str, /) -> None: ...
+
+    @property
+    def patterns(self) -> list[str]:
+        """Globs (`*`, `?`, case-insensitive), e.g. ['*.png', '*.jpg']."""
+
+    @patterns.setter
+    def patterns(self, arg: Sequence[str], /) -> None: ...
+
+class FileDialogOptions:
+    def __init__(self) -> None: ...
+
+    @property
+    def mode(self) -> FileBrowser.Mode: ...
+
+    @mode.setter
+    def mode(self, arg: FileBrowser.Mode, /) -> None: ...
+
+    @property
+    def title(self) -> str: ...
+
+    @title.setter
+    def title(self, arg: str, /) -> None: ...
+
+    @property
+    def start_dir(self) -> str: ...
+
+    @start_dir.setter
+    def start_dir(self, arg: str, /) -> None: ...
+
+    @property
+    def default_name(self) -> str: ...
+
+    @default_name.setter
+    def default_name(self, arg: str, /) -> None: ...
+
+    @property
+    def filters(self) -> list[FileFilter]: ...
+
+    @filters.setter
+    def filters(self, arg: Sequence[FileFilter], /) -> None: ...
+
+    @property
+    def multiple(self) -> bool: ...
+
+    @multiple.setter
+    def multiple(self, arg: bool, /) -> None: ...
+
+def filter_extensions(filter: FileFilter) -> list[str]:
+    """
+    The extensions a filter's globs name ('*.png' -> 'png'); ['*'] when a pattern has none (every file).
+    """
+
 class Context:
     def __init__(self, sink: IRenderSink) -> None: ...
 
@@ -1304,6 +1368,27 @@ class Context:
         """Host clipboard read callback; absent = clipboard ops are no-ops."""
 
     def set_clipboard_sink(self, sink: Callable[[str], None]) -> Context: ...
+
+    def post(self, fn: Callable[[], None]) -> None:
+        """
+        Run fn on the UI thread at the start of the next tick. Safe to call from any thread.
+        """
+
+    def set_file_dialog_host(self, host: Callable[[FileDialogOptions, Callable[[Sequence[str]], None]], bool] | None) -> Context:
+        """
+        A host file chooser for show_file_dialog: host(options, done) -> bool. Return False to decline (the FileBrowser opens), or True and call done(paths) once, from any thread ([] = cancelled). None removes it.
+        """
+
+    def use_native_file_dialogs(self, parent: int = 0) -> bool:
+        """
+        Use the system file chooser for show_file_dialog (Windows IFileDialog, macOS NSOpenPanel, zenity/kdialog on Linux). parent: the native window handle to keep it over (HWND, NSWindow*), or 0. False when this platform has none. The GLFW and SDL attach_services call this.
+        """
+
+    @property
+    def host_dialog_open(self) -> bool:
+        """
+        True while a host file chooser is open; app input is blocked meanwhile.
+        """
 
     def close_popups(self) -> None: ...
 
@@ -2419,6 +2504,14 @@ class ScrollArea(Widget):
         Viewport edge -> content spacing (default 2, 2); the scrollbar gutter is added on the right while scrolling.
         """
 
+    def set_fit_content(self, max_height: float) -> ScrollArea:
+        """
+        Size to the content (up to max_height logical px; taller content scrolls) instead of hint_w / hint_h. 0 uses the hints.
+        """
+
+    @property
+    def fit_content(self) -> float: ...
+
     @property
     def scroll_y(self) -> float: ...
 
@@ -2453,6 +2546,24 @@ class ListView(Widget):
 
     def set_single_click_activate(self, value: bool) -> ListView: ...
 
+    def set_multi_select(self, value: bool) -> ListView: ...
+
+    def on_selection_change(self, value: Callable[[Sequence[int]], None]) -> ListView: ...
+
+    def set_selection(self, rows: Sequence[int], fire_callback: bool = False) -> ListView:
+        """
+        Replace the selected rows (one row without multi-select); the last becomes the lead.
+        """
+
+    @property
+    def multi_select(self) -> bool: ...
+
+    @property
+    def selection(self) -> list[int]:
+        """The selected rows, ascending."""
+
+    def is_selected(self, row: int) -> bool: ...
+
     @property
     def selected(self) -> int: ...
 
@@ -2474,6 +2585,14 @@ class Dropdown(Widget):
     def set_selected(self, value: int, fire_callback: bool = False) -> Dropdown: ...
 
     def on_select(self, value: Callable[[int], None]) -> Dropdown: ...
+
+    def set_max_visible_items(self, n: int) -> Dropdown:
+        """
+        Rows the popup shows before it scrolls (default 12; 0: as many as the window fits). Takes effect at the next open.
+        """
+
+    @property
+    def max_visible_items(self) -> int: ...
 
     @property
     def selected(self) -> int: ...
@@ -2916,6 +3035,10 @@ class FileBrowser(Dialog):
 
     def set_show_hidden(self, value: bool) -> FileBrowser: ...
 
+    def set_multiple(self, value: bool) -> FileBrowser: ...
+
+    def on_pick_many(self, value: Callable[[Sequence[str]], None]) -> FileBrowser: ...
+
     def set_path(self, dir: str) -> FileBrowser: ...
 
     @property
@@ -2925,6 +3048,12 @@ class FileBrowser(Dialog):
         """
         path()/selection(): current directory and the picked file ('' when nothing is chosen).
         """
+
+    def selections(self) -> list[str]:
+        """Every chosen path (several with set_multiple); [] when none."""
+
+    @property
+    def multiple(self) -> bool: ...
 
     @property
     def filters(self) -> list[str]: ...
@@ -2951,6 +3080,11 @@ class FileBrowser(Dialog):
 
     @property
     def open_button(self) -> Button: ...
+
+def show_file_dialog(ctx: Context, done: Callable[[Sequence[str]], None] | None, *, mode: FileBrowser.Mode = FileBrowser.Mode.Open, title: str = '', start_dir: str = '', default_name: str = '', filters: Sequence[FileFilter | tuple[str, Sequence[str]]] = [], multiple: bool = False) -> FileBrowser:
+    """
+    Ask for files or a folder: the host's chooser when one is set (Context.use_native_file_dialogs / attach_services), else a modal FileBrowser. done(paths) runs once on the UI thread ([] = cancelled). Returns the FileBrowser when one opened at once, else None.
+    """
 
 class ImageView(Widget):
     def __init__(self, id: str = '') -> None: ...

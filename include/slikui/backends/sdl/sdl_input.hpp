@@ -27,7 +27,9 @@
 // 3. SdlWindow (sdl_window.hpp): creates the window + GL context and owns an
 //    SdlInput.
 //
-// attach_services(ctx, window) wires the system clipboard and cursor shapes.
+// attach_services(ctx, window) wires the system clipboard, cursor shapes and
+// SDL's native file chooser (used by slikui::show_file_dialog). Define
+// SLIKUI_NO_NATIVE_FILE_DIALOGS to keep slikui's own FileBrowser instead.
 //
 // Coordinates: SDL3 reports mouse positions in window coordinates (points),
 // the logical space Context lays out in; FrameResize carries framebuffer
@@ -48,6 +50,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <atomic>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -223,10 +226,104 @@ inline bool translate(const SDL_Event& e, std::vector<Event>& out) {
     return true;
 }
 
+// --- native file chooser -------------------------------------------------------------
+
+// SDL's filter list for `o`: one {name, "png;jpg"} per FileFilter (see
+// filter_extensions; "*" is every file). The entries point into `names`
+// and `patterns`, which must outlive them.
+struct DialogFilters {
+    std::vector<std::string> names, patterns;
+    std::vector<SDL_DialogFileFilter> list;
+};
+inline void build_dialog_filters(const FileDialogOptions& o, DialogFilters& out) {
+    out.names.clear();
+    out.patterns.clear();
+    out.list.clear();
+    for (const auto& f : o.filters) {
+        std::string joined;
+        for (const auto& e : filter_extensions(f)) joined += (joined.empty() ? "" : ";") + e;
+        out.names.push_back(f.name.empty() ? joined : f.name);
+        out.patterns.push_back(std::move(joined));
+    }
+    for (size_t i = 0; i < out.names.size(); ++i) // after: no reallocation now
+        out.list.push_back({out.names[i].c_str(), out.patterns[i].c_str()});
+}
+
+// A FileDialogHost on SDL's native chooser (SDL_ShowFileDialogWithProperties:
+// the platform dialog, or the xdg portal / zenity on Linux), modal to
+// `parent` when given. SDL answers through a callback, possibly on another
+// thread; slikui hands the result to the app during tick. When SDL fails
+// while starting the chooser (nothing to show it with), the host declines
+// and slikui opens its FileBrowser instead. Call from the main thread.
+inline FileDialogHost file_dialog_host(SDL_Window* parent = nullptr) {
+    return [parent](const FileDialogOptions& o, FileDialogDone done) -> bool {
+        // Lives until both the call and SDL's callback are finished with it
+        // (SDL reads the filters until the callback).
+        struct Request {
+            FileDialogDone done;
+            DialogFilters filters;
+            SDL_PropertiesID props = 0;
+            std::atomic<int> refs{2};
+            std::atomic<bool> in_call{true}, failed_in_call{false};
+            void release() {
+                if (--refs > 0) return;
+                SDL_DestroyProperties(props);
+                delete this;
+            }
+            static void SDLCALL answer(void* ud, const char* const* files, int /*filter*/) {
+                auto* rq = static_cast<Request*>(ud);
+                if (!files) {
+                    // SDL could not show a chooser. While starting: decline
+                    // (the FileBrowser opens). Later: a cancel.
+                    if (rq->in_call) rq->failed_in_call = true;
+                    else rq->done({});
+                } else {
+                    std::vector<std::string> paths;
+                    for (; *files; ++files) paths.emplace_back(*files);
+                    rq->done(std::move(paths)); // empty: cancelled
+                }
+                rq->release();
+            }
+        };
+        auto* rq = new Request;
+        rq->done = std::move(done);
+        build_dialog_filters(o, rq->filters);
+        std::string location = o.start_dir;
+        if (o.mode == FileDialogMode::Save && !o.default_name.empty())
+            location = location.empty() ? o.default_name
+                                        : location + "/" + o.default_name;
+
+        SDL_PropertiesID props = rq->props = SDL_CreateProperties();
+        if (!rq->filters.list.empty()) {
+            SDL_SetPointerProperty(props, SDL_PROP_FILE_DIALOG_FILTERS_POINTER,
+                                   rq->filters.list.data());
+            SDL_SetNumberProperty(props, SDL_PROP_FILE_DIALOG_NFILTERS_NUMBER,
+                                  Sint64(rq->filters.list.size()));
+        }
+        if (parent) SDL_SetPointerProperty(props, SDL_PROP_FILE_DIALOG_WINDOW_POINTER, parent);
+        if (!location.empty())
+            SDL_SetStringProperty(props, SDL_PROP_FILE_DIALOG_LOCATION_STRING, location.c_str());
+        if (!o.title.empty())
+            SDL_SetStringProperty(props, SDL_PROP_FILE_DIALOG_TITLE_STRING, o.title.c_str());
+        SDL_SetBooleanProperty(props, SDL_PROP_FILE_DIALOG_MANY_BOOLEAN,
+                               o.multiple && o.mode == FileDialogMode::Open);
+        SDL_FileDialogType type = o.mode == FileDialogMode::Save     ? SDL_FILEDIALOG_SAVEFILE
+                                  : o.mode == FileDialogMode::Folder ? SDL_FILEDIALOG_OPENFOLDER
+                                                                     : SDL_FILEDIALOG_OPENFILE;
+        SDL_ShowFileDialogWithProperties(type, &Request::answer, rq, props);
+        rq->in_call = false;
+        bool accepted = !rq->failed_in_call;
+        // Declined: `done` is never called (slikui ignores it anyway).
+        rq->release();
+        return accepted;
+    };
+}
+
 // --- host services ------------------------------------------------------------------
 
-// System clipboard + cursor shapes. SDL's clipboard and cursor are global,
-// so no window is needed. Call once per Context.
+// System clipboard + cursor shapes, plus SDL's native file chooser (no
+// parent window: see the overload). SDL's clipboard and cursor are global.
+// Call once per Context.
 inline void attach_services(Context& ctx) {
     ctx.set_clipboard_source([] {
         char* s = SDL_GetClipboardText(); // never null; "" when empty
@@ -259,6 +356,17 @@ inline void attach_services(Context& ctx) {
         }
         SDL_SetCursor(slot == 0 ? SDL_GetDefaultCursor() : cursors.get(shape, slot));
     });
+#ifndef SLIKUI_NO_NATIVE_FILE_DIALOGS
+    ctx.set_file_dialog_host(file_dialog_host());
+#endif
+}
+
+// As above, with file choosers modal to `window`.
+inline void attach_services(Context& ctx, SDL_Window* window) {
+    attach_services(ctx);
+#ifndef SLIKUI_NO_NATIVE_FILE_DIALOGS
+    ctx.set_file_dialog_host(file_dialog_host(window));
+#endif
 }
 
 // --- SdlInput: one window's events ------------------------------------------------------

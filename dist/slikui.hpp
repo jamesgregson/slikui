@@ -10351,6 +10351,83 @@ inline void paint_inner_focus_ring(const PaintEnv& env, Rect r) {
 //     ctx.render();          // paint -> sink
 //   }
 
+// ============================================================================
+// slikui/core/file_dialog.hpp
+// ============================================================================
+// slikui/core/file_dialog.hpp - file chooser request types.
+//
+// Apps ask for a file with slikui::show_file_dialog (widgets/shells.hpp).
+// The request goes to the host's native chooser when one is installed
+// (Context::set_file_dialog_host - the SDL3 and GLFW backends do this in
+// attach_services), and to the in-UI FileBrowser otherwise:
+//
+//   slikui::show_file_dialog(ctx,
+//       {.mode = slikui::FileDialogMode::Open,
+//        .filters = {{"Images", {"*.png", "*.jpg"}}}},
+//       [](std::vector<std::string> paths) { /* empty: cancelled */ });
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace slikui {
+
+enum class FileDialogMode : std::uint8_t { Open, Save, Folder };
+
+// A named group of glob patterns, e.g. {"Images", {"*.png", "*.jpg"}}.
+// Patterns use `*` and `?` and match case-insensitively. Native choosers
+// mostly filter by extension: a pattern that is not "*.ext" (or "*") may be
+// shown as "all files" there.
+struct FileFilter {
+    std::string name;
+    std::vector<std::string> patterns;
+};
+
+struct FileDialogOptions {
+    FileDialogMode mode = FileDialogMode::Open;
+    std::string title;        // empty: the chooser's default ("Open", ...)
+    std::string start_dir;    // empty: the chooser's default
+    std::string default_name; // Save: the suggested file name
+    std::vector<FileFilter> filters; // empty: every file
+    bool multiple = false;    // Open: allow picking several files
+};
+
+// The extensions a filter names, for native choosers that filter by
+// extension: "*.png" -> "png", "*.tar.gz" -> "tar.gz", and patterns such as
+// "data_*.csv" or "notes.txt" widen to "csv" / "txt". A pattern with no
+// usable extension ("*", "*.*", "Makefile", "*.?pp") makes the whole filter
+// {"*"}, every file: showing too much beats hiding what the app asked for.
+// Duplicates are dropped.
+inline std::vector<std::string> filter_extensions(const FileFilter& f) {
+    auto wild = [](const std::string& s) { return s.find_first_of("*?") != std::string::npos; };
+    std::vector<std::string> out;
+    for (const std::string& p : f.patterns) {
+        size_t dot = p.find('.');
+        if (dot == std::string::npos) return {"*"};
+        std::string ext = p.substr(dot + 1);              // "tar.gz"
+        if (wild(ext)) ext = p.substr(p.rfind('.') + 1); // "a.b*.c" -> "c"
+        if (ext.empty() || wild(ext)) return {"*"};
+        bool seen = false;
+        for (const auto& e : out) seen = seen || e == ext;
+        if (!seen) out.push_back(std::move(ext));
+    }
+    if (out.empty()) out.push_back("*");
+    return out;
+}
+
+// Receives the chosen paths; empty when the user cancelled.
+using FileDialogDone = std::function<void(std::vector<std::string>)>;
+
+// A host's native chooser. Return false to decline (no chooser available),
+// and slikui falls back to its own FileBrowser. Return true to take the
+// request: then call `done` exactly once, from any thread, now or later.
+// slikui delivers the result to the app on the UI thread during
+// Context::tick, and treats a `done` destroyed uncalled as a cancel.
+using FileDialogHost = std::function<bool(const FileDialogOptions&, FileDialogDone)>;
+
+} // namespace slikui
+
 // (already included above: slikui/layout/layout.hpp)
 // (already included above: slikui/render/sink.hpp)
 // (already included above: slikui/style/theme.hpp)
@@ -10360,8 +10437,12 @@ inline void paint_inner_focus_ring(const PaintEnv& env, Rect r) {
 // (already included above: slikui/widgets/widget.hpp)
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <functional>
+#include <iterator>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -10506,6 +10587,82 @@ public:
         if (clipboard_sink_) clipboard_sink_(std::move(text));
     }
 
+    // --- posted work ---
+    //
+    // Runs `f` on the UI thread at the start of the next tick(), outside
+    // event handling. Safe to call from any thread (e.g. a native dialog's
+    // completion callback). Work posted while the queue runs runs in the
+    // same tick, up to a few rounds; the rest waits for the next tick. If
+    // `f` throws, the exception leaves tick() and the work queued after it
+    // runs at the next tick.
+    void post(std::function<void()> f) {
+        std::lock_guard<std::mutex> lock(posted_->mutex);
+        posted_->items.push_back(std::move(f));
+    }
+
+    // --- file choosers (host-provided) ---
+    //
+    // The host's native file chooser (see core/file_dialog.hpp). The SDL3
+    // and GLFW backends install one in attach_services; without one,
+    // show_file_dialog (widgets/shells.hpp) uses the in-UI FileBrowser.
+    Context& set_file_dialog_host(FileDialogHost f) {
+        file_dialog_host_ = std::move(f);
+        return *this;
+    }
+    const FileDialogHost& file_dialog_host() const { return file_dialog_host_; }
+    // True while a host file chooser is open. The app's input is blocked
+    // meanwhile (as under a modal dialog): the chooser owns the user.
+    bool host_dialog_open() const { return host_dialogs_open_ > 0; }
+
+    // Hands a request to the host chooser: false when there is no host or
+    // it declines (nothing else happens then). On acceptance the app's
+    // input state is reset (the chooser takes the pointer and keyboard) and
+    // input stays blocked until the result reaches `done`, on the UI thread
+    // during a later tick(). Call it outside event handling - it may block
+    // until the user closes the chooser. show_file_dialog does all this.
+    bool start_host_file_dialog(const FileDialogOptions& o, const FileDialogDone& done) {
+        if (!file_dialog_host_) return false;
+        const std::uint64_t id = ++host_dialog_seq_;
+        host_dialog_done_.push_back({id, done});
+        // The host's callback carries only the id and a weak queue
+        // reference: it may run on another thread, or after this Context
+        // is gone. The app's callback stays here, on the UI thread.
+        struct Token {
+            std::weak_ptr<PostQueue> queue;
+            Context* ctx;
+            std::uint64_t id;
+            std::atomic<bool> fired{false};
+            void deliver(std::vector<std::string> paths) {
+                if (fired.exchange(true)) return; // exactly once
+                if (auto q = queue.lock()) {
+                    std::lock_guard<std::mutex> lock(q->mutex);
+                    q->items.push_back([c = ctx, i = id, p = std::move(paths)]() mutable {
+                        c->finish_host_dialog(i, std::move(p));
+                    });
+                }
+            }
+            ~Token() { deliver({}); } // dropped uncalled: a cancel
+        };
+        auto token = std::make_shared<Token>();
+        token->queue = posted_;
+        token->ctx = this;
+        token->id = id;
+        bool accepted = file_dialog_host_(
+            o, [token](std::vector<std::string> paths) { token->deliver(std::move(paths)); });
+        if (!accepted) {
+            token->fired = true; // no cancel for a declined request
+            host_dialog_done_.pop_back();
+            return false;
+        }
+        ++host_dialogs_open_;
+        // The chooser took the pointer and keyboard: releases and key-ups
+        // will not come back here.
+        Event lost{};
+        lost.type = Event::Type::FocusLost;
+        handle(lost);
+        return true;
+    }
+
     // --- tree ---
 
     template <class T, class... Args>
@@ -10545,6 +10702,12 @@ public:
         menu_bar_ = menu_return_ = nullptr;
         popups_.clear();  // popup widgets may hold callbacks
         dialogs_.clear(); // dialog entries (owned dialogs move to closing_)
+        host_dialog_done_.clear(); // app callbacks of open host choosers
+        host_dialogs_open_ = 0;
+        {
+            std::lock_guard<std::mutex> lock(posted_->mutex);
+            posted_->items.clear(); // posted closures may hold callbacks
+        }
         toasts_.clear();  // owned toast widgets
         root_.reset();    // the tree itself
         flush_closing();  // widgets deferred by close_popups()
@@ -10623,6 +10786,7 @@ public:
     // --- frame ---
 
     void tick(Time t) {
+        if (busy_ == 0) run_posted();
         {
             Busy busy(*this);
             tick_pass(t);
@@ -10923,7 +11087,7 @@ public:
     // is not mouse_transparent() lies under `pos`. Pure layout (Column, Row,
     // Spacer) lets the pointer through to the scene.
     bool wants_mouse(Vec2 pos) {
-        if (mouse_capture_ || topmost_modal()) return true;
+        if (mouse_capture_ || topmost_modal() || host_dialog_open()) return true;
         for (Widget* t : press_target_)
             if (t) return true;
         for (auto& d : dialogs_)
@@ -10938,7 +11102,9 @@ public:
 
     // True when the UI should get key events: a widget has keyboard focus
     // (text field, slider, ...) or a modal dialog is open.
-    bool wants_keyboard() const { return focused_ != nullptr || topmost_modal() != nullptr; }
+    bool wants_keyboard() const {
+        return focused_ != nullptr || topmost_modal() != nullptr || host_dialog_open();
+    }
 
     // --- mouse capture ---
 
@@ -11024,6 +11190,43 @@ private:
     // Marks "inside an operation": focus notifications queue until the
     // outermost Busy closes, then flush. Keeps widget callbacks from running
     // while a Context loop (popups, dialogs, tick) is mid-iteration.
+    struct PostQueue {
+        std::mutex mutex;
+        std::vector<std::function<void()>> items;
+    };
+    void run_posted() {
+        for (int round = 0; round < 4; ++round) {
+            std::vector<std::function<void()>> batch;
+            {
+                std::lock_guard<std::mutex> lock(posted_->mutex);
+                batch.swap(posted_->items);
+            }
+            if (batch.empty()) return;
+            for (size_t i = 0; i < batch.size(); ++i) {
+                try {
+                    batch[i]();
+                } catch (...) {
+                    // Keep the rest for the next tick, ahead of anything
+                    // posted since, then let the caller see the error.
+                    std::lock_guard<std::mutex> lock(posted_->mutex);
+                    posted_->items.insert(posted_->items.begin(),
+                                          std::make_move_iterator(batch.begin() + long(i) + 1),
+                                          std::make_move_iterator(batch.end()));
+                    throw;
+                }
+            }
+        }
+    }
+    void finish_host_dialog(std::uint64_t id, std::vector<std::string> paths) {
+        auto it = std::find_if(host_dialog_done_.begin(), host_dialog_done_.end(),
+                               [id](const auto& d) { return d.first == id; });
+        if (it == host_dialog_done_.end()) return; // dropped by clear_tree
+        FileDialogDone done = std::move(it->second);
+        host_dialog_done_.erase(it);
+        if (host_dialogs_open_ > 0) --host_dialogs_open_;
+        if (done) done(std::move(paths));
+    }
+
     struct Busy {
         Context& c;
         explicit Busy(Context& ctx) : c(ctx) { ++c.busy_; }
@@ -11500,6 +11703,13 @@ private:
     std::function<std::string()> clipboard_source_;
     std::function<void(std::string)> clipboard_sink_;
 
+    // posted work (see post) and host file choosers in flight
+    std::shared_ptr<PostQueue> posted_ = std::make_shared<PostQueue>();
+    FileDialogHost file_dialog_host_;
+    std::vector<std::pair<std::uint64_t, FileDialogDone>> host_dialog_done_;
+    std::uint64_t host_dialog_seq_ = 0;
+    int host_dialogs_open_ = 0;
+
     // global accelerators (see add_shortcut)
     std::vector<Shortcut> shortcuts_;
 
@@ -11629,6 +11839,10 @@ inline Widget& show_tooltip_for(Context& ctx, const std::string& text, Vec2 pos)
 
 inline void Context::handle_event(const Event& e) {
     using T = Event::Type;
+
+    // A host file chooser is open: it owns the user, so the app's input
+    // stays out (resizes and focus loss still apply).
+    if (host_dialog_open() && e.type != T::FrameResize && e.type != T::FocusLost) return;
 
     switch (e.type) {
     case T::FrameResize:
@@ -14142,7 +14356,25 @@ public:
     // Reveal a laid-out descendant (or a row rect: TreeView::row_rect).
     float scroll_to(const Widget& w) { return scroll_into_view(w.bounds); }
 
-    Size measure(const Constraints& c) override { return c.clamp({hint_w_, hint_h_}); }
+    // Size to the content instead of hint_w_ / hint_h_: as tall as the
+    // content up to `max_height` (logical px), as wide as it plus the
+    // insets and, when it scrolls, the scrollbar gutter - e.g. a popup list
+    // that scrolls past a dozen rows. 0 (the default) uses the hints.
+    ScrollArea& set_fit_content(float max_height) {
+        fit_max_h_ = std::fmax(max_height, 0.f);
+        return *this;
+    }
+    float fit_content() const { return fit_max_h_; }
+
+    Size measure(const Constraints& c) override {
+        if (fit_max_h_ <= 0) return c.clamp({hint_w_, hint_h_});
+        const float insets = content_inset_l_ + content_inset_r_;
+        Size s = content_->measure(
+            Constraints::loose({std::fmax(c.max.x - insets, 0.f), kInfinite}));
+        float h = std::fmin(std::fmin(s.h, fit_max_h_), c.max.y);
+        float w = s.w + insets + (s.h > h ? kBarGap + bar_w_ + 2.f : 0.f);
+        return c.clamp({w, h});
+    }
 
     void arrange(const Rect& area) override {
         bounds = area;
@@ -14266,6 +14498,7 @@ public:
 private:
     Column* content_ = nullptr;
     float scroll_y_ = 0, max_scroll_ = 0, content_height_ = 0;
+    float fit_max_h_ = 0;  // set_fit_content: 0 = size from the hints
     static constexpr float kBarGap = 6; // content -> thumb
     float bar_w_ = 8;           // thumb width; sits 2px from the right edge
     float content_inset_l_ = 2; // breathing room inside the clip rect
@@ -14280,6 +14513,12 @@ private:
 // Keyboard (when focused): Up/Down move the selection, Home/End jump to the
 // ends, PageUp/PageDown move by a viewport of rows; each move fires
 // on_select and scrolls the row into view. Enter or Space fires on_activate.
+//
+// Multi-select (set_multi_select): Ctrl/Cmd-click toggles a row, Shift-click
+// selects the range from the last row clicked, Shift with the move keys
+// extends that range, and Ctrl/Cmd+A selects every row. selected() is then
+// the lead row - the one last clicked or moved to - and selection() lists
+// every selected row.
 // ---------------------------------------------------------------------------
 class ListView : public Widget {
 public:
@@ -14287,18 +14526,68 @@ public:
 
     ListView& set_items(std::vector<std::string> items) {
         items_ = std::move(items);
+        marked_.resize(items_.size(), false);
         valid_ = false;
         return *this;
     }
+    // Selects the single row `index` (-1: none), clearing a multi-selection.
     ListView& set_selected(long index, bool fire_callback = false) {
         const bool changed = index != selected_;
         selected_ = index;
+        anchor_ = index;
+        set_marks_single(index);
         if (fire_callback && changed && index >= 0 && size_t(index) < items_.size() && on_select_)
             on_select_(size_t(index));
         return *this;
     }
     long selected() const { return selected_; }
     ListView& on_select(std::function<void(size_t)> f) { on_select_ = std::move(f); return *this; }
+
+    // Multi-select is off by default. Turning it off keeps only the lead row.
+    ListView& set_multi_select(bool on) {
+        multi_ = on;
+        if (!on) set_marks_single(selected_);
+        return *this;
+    }
+    bool multi_select() const { return multi_; }
+    // The selected rows, ascending. Without multi-select: selected(), if any.
+    std::vector<size_t> selection() const {
+        std::vector<size_t> out;
+        if (!multi_) {
+            if (selected_ >= 0 && size_t(selected_) < items_.size()) out.push_back(size_t(selected_));
+            return out;
+        }
+        for (size_t i = 0; i < marked_.size(); ++i)
+            if (marked_[i]) out.push_back(i);
+        return out;
+    }
+    bool is_selected(size_t index) const {
+        if (!multi_) return long(index) == selected_;
+        return index < marked_.size() && marked_[index];
+    }
+    // Replaces the selection (multi-select only keeps more than one row);
+    // the last row given becomes the lead. Out-of-range rows are ignored.
+    ListView& set_selection(const std::vector<size_t>& rows, bool fire_callback = false) {
+        const std::vector<size_t> before = selection();
+        marked_.assign(items_.size(), false);
+        long lead = -1;
+        for (size_t r : rows)
+            if (r < marked_.size()) {
+                if (!multi_) marked_.assign(marked_.size(), false);
+                marked_[r] = true;
+                lead = long(r);
+            }
+        selected_ = anchor_ = lead;
+        if (fire_callback && selection() != before && on_selection_change_)
+            on_selection_change_(selection());
+        return *this;
+    }
+    // Fires when the user changes which rows are selected (either mode),
+    // with selection().
+    ListView& on_selection_change(std::function<void(std::vector<size_t>)> f) {
+        on_selection_change_ = std::move(f);
+        return *this;
+    }
     // Double-click on an item (after its on_select for the first click), or
     // Enter / Space on the selection.
     ListView& on_activate(std::function<void(size_t)> f) { on_activate_ = std::move(f); return *this; }
@@ -14334,7 +14623,7 @@ public:
         size_t last = size_t(std::clamp(std::ceil((env.visible_rect.bottom() - bounds.y) / rh), 0.f, n));
         for (size_t i = first; i < last; ++i) {
             Rect row{bounds.x, bounds.y + float(i) * rh, bounds.w, rh};
-            if (long(i) == selected_) env.list.rect(row, t.accent.faded(.25f), 4);
+            if (is_selected(i)) env.list.rect(row, t.accent.faded(.25f), 4);
             else if (i == hovered_ && enabled)
                 env.list.rect(row, t.surface_alt, 4);
 
@@ -14356,9 +14645,24 @@ public:
         if (e.type == Event::Type::MousePress && e.button == MouseLeft && enabled && bounds.contains(e.pos)) {
             long idx = row_at(e.pos.y);
             if (idx >= 0) {
+                const std::vector<size_t> before = selection();
+                const bool toggle = multi_ && e.shortcut_mod() && !e.shift();
+                const bool extend = multi_ && e.shift() && anchor_ >= 0;
+                if (toggle) {
+                    marked_[size_t(idx)] = !marked_[size_t(idx)];
+                    anchor_ = idx;
+                } else if (extend) {
+                    select_range(anchor_, idx, e.shortcut_mod());
+                } else {
+                    anchor_ = idx;
+                    set_marks_single(idx);
+                }
                 selected_ = idx;
                 if (on_select_) on_select_(size_t(idx));
-                if ((e.clicks == 2 || single_click_activate_) && on_activate_)
+                if (selection() != before && on_selection_change_) on_selection_change_(selection());
+                // A modified click only edits the selection.
+                const bool plain = !toggle && !extend;
+                if (plain && (e.clicks == 2 || single_click_activate_) && on_activate_)
                     on_activate_(size_t(idx));
             }
             return true;
@@ -14392,7 +14696,13 @@ public:
 private:
     bool on_key(const Event& e) {
         long to = list_key_target(e.key, selected_, long(items_.size()), page_rows_);
-        if (to >= 0) return move_to(to);
+        if (to >= 0) return move_to(to, multi_ && e.shift());
+        if (multi_ && e.key == Key::A && e.shortcut_mod() && !e.shift()) {
+            const std::vector<size_t> before = selection();
+            marked_.assign(items_.size(), true);
+            if (selection() != before && on_selection_change_) on_selection_change_(selection());
+            return true;
+        }
         switch (e.key) {
         case Key::Enter:
         case Key::Space:
@@ -14403,14 +14713,34 @@ private:
             return false;
         }
     }
-    bool move_to(long idx) {
+    // Moves the lead to `idx`: the selection becomes that row, or (extend)
+    // the range from the anchor to it.
+    bool move_to(long idx, bool extend = false) {
         idx = std::clamp(idx, 0L, long(items_.size()) - 1);
+        const std::vector<size_t> before = selection();
+        if (extend && anchor_ >= 0) {
+            select_range(anchor_, idx, false);
+        } else {
+            anchor_ = idx;
+            set_marks_single(idx);
+        }
         if (idx != selected_) {
             selected_ = idx;
             if (on_select_) on_select_(size_t(idx));
         }
+        if (selection() != before && on_selection_change_) on_selection_change_(selection());
         if (ctx) ctx->reveal_rect(*this, row_rect(size_t(idx)));
         return true; // consumed even at the ends
+    }
+    // Marks rows a..b (either order); `add` keeps the other marks.
+    void select_range(long a, long b, bool add) {
+        if (!add) marked_.assign(items_.size(), false);
+        long lo = std::max(0L, std::min(a, b)), hi = std::min(long(items_.size()) - 1, std::max(a, b));
+        for (long i = lo; i <= hi; ++i) marked_[size_t(i)] = true;
+    }
+    void set_marks_single(long index) {
+        marked_.assign(items_.size(), false);
+        if (index >= 0 && size_t(index) < marked_.size()) marked_[size_t(index)] = true;
     }
 
     // Row height in logical px.
@@ -14437,12 +14767,16 @@ private:
 
     std::vector<std::string> items_;
     long selected_ = -1;
+    long anchor_ = -1;          // multi-select: where Shift ranges start
+    std::vector<bool> marked_;  // multi-select: selected rows (by index)
+    bool multi_ = false;
     size_t hovered_ = size_t(-1);
     bool single_click_activate_ = false;
     mutable long page_rows_ = 10; // rows on screen, from the last paint
     mutable float line_height_ = 0, natural_w_ = 100, valid_scale_ = 0;
     mutable bool valid_ = false;
     std::function<void(size_t)> on_select_, on_activate_;
+    std::function<void(std::vector<size_t>)> on_selection_change_;
 };
 
 // ---------------------------------------------------------------------------
@@ -14589,6 +14923,10 @@ private:
 // focus in it (Up/Down browse, Enter or a click commits, Escape closes and
 // focus returns to the Dropdown). While closed, Up/Down step the selection
 // and Home/End jump to the ends, firing on_select.
+//
+// The list shows up to max_visible_items() rows (default 12) and scrolls
+// past that - also when the window is too short - opening with the
+// selected row in view.
 // ---------------------------------------------------------------------------
 class Dropdown : public Widget {
 public:
@@ -14610,10 +14948,17 @@ public:
     }
     long selected() const { return selected_; }
     Dropdown& on_select(std::function<void(size_t)> f) { on_select_ = std::move(f); return *this; }
+    // Rows the popup shows before it scrolls (0: as many as the window
+    // fits). Takes effect at the next open.
+    Dropdown& set_max_visible_items(size_t n) { max_visible_ = n; return *this; }
+    size_t max_visible_items() const { return max_visible_; }
     // The open popup's list, or null while closed.
     ListView* popup_list() const {
         ListView* l = *open_list_;
-        return l && ctx && l->parent && ctx->popup_open(l->parent) ? l : nullptr;
+        if (!l || !ctx) return nullptr;
+        const Widget* top = l; // the popup panel: ScrollArea > Column > list
+        while (top->parent) top = top->parent;
+        return ctx->popup_open(top) ? l : nullptr;
     }
 
     bool focusable() const override { return true; }
@@ -14726,7 +15071,13 @@ private:
         panel->background_ = ctx->theme().surface;
         panel->border_ = ctx->theme().border;
         panel->draw_border_ = true;
-        auto& list = panel->add<ListView>();
+        // Rows past max_visible_ scroll. No insets: a list that fits is laid
+        // out exactly as without the ScrollArea.
+        auto& scroll = panel->add<ScrollArea>();
+        const float row_h = ctx->text_metrics().line_height + 10.f; // ListView's row
+        scroll.set_content_insets(0, 0).set_fit_content(
+            max_visible_ > 0 ? float(max_visible_) * row_h : kInfinite);
+        auto& list = scroll.add<ListView>();
         list.set_items(items_).set_selected(selected_);
         // Arrow keys only move the highlight; a click or Enter commits.
         list.set_single_click_activate(true);
@@ -14736,19 +15087,21 @@ private:
             ctx->close_popups();
         });
         *open_list_ = &list;
-        // Longest item decides popup width.
-        float inv = 1.f / ui_scale();
-        float w = 0;
-        for (const auto& it : items_)
-            w = std::fmax(w, ctx->font().measure_width(it, ctx->theme().s(ctx->theme().base_font_px)) * inv + 40.f);
+        // The longest item decides the width (ListView's natural size).
         ctx->push_popup(std::move(panel), {bounds.x, bounds.bottom() + 2});
-        (void)w; // width derives from ListView natural size (see Context::push_popup)
+        // Open with the selected row centred in a list that scrolls.
+        if (scroll.max_scroll() > 0 && selected_ >= 0) {
+            const Rect row = list.row_rect(size_t(selected_));
+            scroll.set_scroll_y(row.y - list.bounds.y - (scroll.bounds.h - row.h) * .5f);
+            scroll.arrange(scroll.bounds); // in place before the first paint
+        }
         if (keyboard) ctx->set_focus(&list);
     }
 
     std::vector<std::string> items_;
     std::string placeholder_;
     long selected_ = -1;
+    size_t max_visible_ = 12;
     mutable bool label_valid_ = false;
     mutable text::TextLayout label_;
     mutable float label_w_ = 0, cached_line_height_ = 0;
@@ -26743,10 +27096,15 @@ private:
 // Mode::Folder picks a directory instead: only folders are listed, there is
 // no name field, and Choose picks the selected folder (or, with none
 // selected, the one being shown).
+// set_multiple(true) lets Open pick several files (Ctrl/Cmd- and
+// Shift-click); the name field then lists them quoted: "a.png" "b.png".
+//
+// Apps usually reach this through show_file_dialog, which prefers the
+// host's native chooser and falls back to a FileBrowser.
 // ---------------------------------------------------------------------------
 class FileBrowser : public Dialog {
 public:
-    enum class Mode : std::uint8_t { Open, Save, Folder };
+    using Mode = FileDialogMode;
 
     FileBrowser(Mode mode, std::string title = {}, std::string widget_id = {})
         : Dialog(title.empty() ? default_title(mode) : std::move(title),
@@ -26758,6 +27116,7 @@ public:
         pane_ = &content().add<ListPane>();
         list_ = &pane_->add<ListView>();
         list_->on_select([this](size_t i) { entry_selected(long(i)); });
+        list_->on_selection_change([this](const std::vector<size_t>&) { selection_changed(); });
         list_->on_activate([this](size_t i) { entry_activated(long(i)); });
         name_ = &content().add<TextField>();
         name_->set_placeholder("file name");
@@ -26797,6 +27156,27 @@ public:
         return *this;
     }
     bool show_hidden() const { return show_hidden_; }
+    // Open mode only: pick several files at once (see selections()).
+    FileBrowser& set_multiple(bool on) {
+        multiple_ = on && mode_ == Mode::Open;
+        list_->set_multi_select(multiple_);
+        return *this;
+    }
+    bool multiple() const { return multiple_; }
+    // Every chosen path: the files named in the name field (several, quoted,
+    // with set_multiple), or the one selection(). Empty when nothing is
+    // chosen; Folder mode: always the one folder.
+    std::vector<std::string> selections() const {
+        std::vector<std::string> out;
+        if (mode_ == Mode::Folder) {
+            out.push_back(selection());
+            return out;
+        }
+        sync_from_list();
+        for (const std::string& n : field_names())
+            out.push_back((path_ / n).lexically_normal().string());
+        return out;
+    }
     // The selected file (path + name field); empty when nothing is chosen.
     // A file selected via list().set_selected() counts as chosen.
     // Folder mode: the selected folder, or the folder being shown when none
@@ -26810,13 +27190,18 @@ public:
             }
             return path_.string();
         }
-        sync_from_list();
-        if (name_->text().empty()) return {};
-        return (path_ / name_->text()).lexically_normal().string();
+        std::vector<std::string> all = selections();
+        return all.empty() ? std::string{} : all.front();
     }
     Mode mode() const { return mode_; }
+    // The pick, once per commit. With set_multiple, on_pick gets the first
+    // path and on_pick_many all of them (both fire when both are set).
     FileBrowser& on_pick(std::function<void(std::string)> f) {
         on_pick_ = std::move(f);
+        return *this;
+    }
+    FileBrowser& on_pick_many(std::function<void(std::vector<std::string>)> f) {
+        on_pick_many_ = std::move(f);
         return *this;
     }
     ListView& list() { return *list_; }
@@ -26827,20 +27212,14 @@ public:
     // nothing is chosen; a selected directory is entered instead.
     // Folder mode always picks (see selection()).
     bool commit() {
-        if (mode_ == Mode::Folder) {
-            std::string sel = selection();
-            if (on_pick_) on_pick_(sel);
-            request_close();
-            return true;
-        }
-        sync_from_list();
-        if (name_->text().empty()) {
+        std::vector<std::string> picks = selections();
+        if (picks.empty()) {
             long i = list_->selected();
             if (i >= 0 && size_t(i) < entries_.size() && is_dir_[size_t(i)]) enter(size_t(i));
             return false;
         }
-        std::string sel = selection();
-        if (on_pick_) on_pick_(sel);
+        if (on_pick_many_) on_pick_many_(picks);
+        if (on_pick_) on_pick_(picks.front());
         request_close();
         return true;
     }
@@ -26948,6 +27327,8 @@ private:
         }
         list_->set_items(entries_).set_selected(-1);
         synced_sel_ = -1;
+        synced_rows_.clear();
+        field_from_list_ = false;
         pane_->scroll_to_top();
         path_label_->set_text(path_.string());
     }
@@ -26956,8 +27337,50 @@ private:
     void entry_selected(long i) {
         synced_sel_ = i;
         if (mode_ == Mode::Folder) return; // no name field
+        if (multiple_) return;             // see selection_changed
         if (i < 0 || size_t(i) >= entries_.size() || is_dir_[size_t(i)]) return;
         name_->set_text(entries_[size_t(i)]);
+    }
+    // Multi-select: the selected files fill the name field (quoted when
+    // more than one); a selection of only folders leaves it alone.
+    void selection_changed() const {
+        if (!multiple_) return;
+        std::vector<size_t> rows = list_->selection();
+        synced_rows_ = rows;
+        std::vector<std::string> names;
+        for (size_t r : rows)
+            if (r < entries_.size() && !is_dir_[r]) names.push_back(entries_[r]);
+        if (names.empty()) {
+            // Deselected down to no files: drop the names the list put
+            // there (a typed name stays, as in single-select).
+            if (field_from_list_) name_->set_text("");
+            field_from_list_ = false;
+            return;
+        }
+        std::string text;
+        if (names.size() == 1) text = names.front();
+        else
+            for (const auto& n : names) text += (text.empty() ? "\"" : " \"") + n + "\"";
+        name_->set_text(text);
+        field_from_list_ = true;
+    }
+    // File names in the name field: one name, or (multi-select) several
+    // quoted ones. Unquoted text is a single name.
+    std::vector<std::string> field_names() const {
+        const std::string& t = name_->text();
+        std::vector<std::string> out;
+        if (multiple_ && t.find('"') != std::string::npos) {
+            size_t p = 0;
+            while ((p = t.find('"', p)) != std::string::npos) {
+                size_t q = t.find('"', p + 1);
+                if (q == std::string::npos) break;
+                if (q > p + 1) out.push_back(t.substr(p + 1, q - p - 1));
+                p = q + 1;
+            }
+        } else if (!t.empty()) {
+            out.push_back(t);
+        }
+        return out;
     }
     // Double-click: enter a directory, pick a file.
     void entry_activated(long i) {
@@ -26965,7 +27388,7 @@ private:
         if (is_dir_[size_t(i)]) {
             enter(size_t(i));
         } else {
-            entry_selected(i);
+            name_->set_text(entries_[size_t(i)]); // the file double-clicked
             commit();
         }
     }
@@ -26979,6 +27402,11 @@ private:
     // directly (set_selected does not fire on_select).
     void sync_from_list() const {
         if (mode_ == Mode::Folder) return;
+        if (multiple_) {
+            if (list_->selection() != synced_rows_)
+                selection_changed();
+            return;
+        }
         long i = list_->selected();
         if (i == synced_sel_) return;
         synced_sel_ = i;
@@ -26997,9 +27425,64 @@ private:
     std::vector<bool> is_dir_;
     std::vector<std::string> filters_;
     bool show_hidden_ = false;
+    bool multiple_ = false;
     mutable long synced_sel_ = -1;
+    mutable std::vector<size_t> synced_rows_; // multi-select: rows last shown
+    mutable bool field_from_list_ = false;    // multi-select: field holds list names
     std::function<void(std::string)> on_pick_;
+    std::function<void(std::vector<std::string>)> on_pick_many_;
 };
+
+// ---------------------------------------------------------------------------
+// show_file_dialog - ask the user for files or a folder (the options and
+// result are in core/file_dialog.hpp).
+//
+// With a host chooser installed (Context::set_file_dialog_host - the SDL3
+// and GLFW backends' attach_services do this), the request runs at the
+// start of the next tick, outside event handling, since a native chooser
+// may block until it closes. Without one, or when the host declines (say,
+// no chooser program on Linux), a modal FileBrowser opens with the same
+// options: at once without a host, at that tick otherwise.
+//
+// `done` runs once, on the UI thread: with the chosen paths, or with none
+// when the user cancels. (Tearing the Context down with a chooser open
+// drops it uncalled.) Returns the FileBrowser when one opened at once - a
+// handle for tests and scripted UIs - else nullptr.
+// ---------------------------------------------------------------------------
+inline FileBrowser& open_file_browser(Context& ctx, const FileDialogOptions& o,
+                                      FileDialogDone done) {
+    auto fb = std::make_unique<FileBrowser>(o.mode, o.title);
+    fb->set_modal(true);
+    if (!o.start_dir.empty()) fb->set_path(o.start_dir);
+    std::vector<std::string> globs;
+    for (const auto& f : o.filters) globs.insert(globs.end(), f.patterns.begin(), f.patterns.end());
+    if (!globs.empty()) fb->set_filters(std::move(globs));
+    fb->set_multiple(o.multiple);
+    if (o.mode == FileDialogMode::Save && !o.default_name.empty())
+        fb->name_field().set_text(o.default_name);
+    // A pick closes the browser too: whichever comes first answers.
+    auto pending = std::make_shared<FileDialogDone>(std::move(done));
+    auto answer = [pending](std::vector<std::string> paths) {
+        if (!*pending) return;
+        FileDialogDone d = std::move(*pending);
+        *pending = nullptr;
+        d(std::move(paths));
+    };
+    fb->on_pick_many(answer);
+    fb->on_close([answer] { answer({}); });
+    FileBrowser& ref = *fb;
+    ctx.open_dialog(std::move(fb));
+    return ref;
+}
+
+inline FileBrowser* show_file_dialog(Context& ctx, FileDialogOptions o, FileDialogDone done) {
+    if (!done) done = [](std::vector<std::string>) {};
+    if (!ctx.file_dialog_host()) return &open_file_browser(ctx, o, std::move(done));
+    ctx.post([&ctx, o = std::move(o), done = std::move(done)]() mutable {
+        if (!ctx.start_host_file_dialog(o, done)) open_file_browser(ctx, o, std::move(done));
+    });
+    return nullptr;
+}
 
 // ---------------------------------------------------------------------------
 // Toast - transient corner notice. Pushed owned via Context::push_toast:
@@ -27656,6 +28139,12 @@ private:
 // OpenGL.framework directly; Linux uses the glvnd/libGL dev headers with
 // GL_GLEXT_PROTOTYPES. If they're missing, install them (see #error below).
 //
+// Windows: not supported yet - its system GL stops at 1.1, and everything
+// newer must be loaded at run time. The header compiles to nothing there
+// (as the GLFW/SDL backends do without their headers), so the single-header
+// distribution still builds; use the software sink. SLIKUI_HAS_OPENGL is
+// defined where OpenglSink exists.
+//
 // GpuBatcher (render/batcher.hpp) turns the DrawList into one instance per
 // command plus scissor/texture batches; this sink uploads the instances once
 // per frame and issues one instanced draw per batch. The SDF fragment shader
@@ -27675,19 +28164,24 @@ private:
 // (already included above: slikui/render/sink.hpp)
 
 #if defined(__APPLE__)
+#  define SLIKUI_HAS_OPENGL 1
 #  define GL_SILENCE_DEPRECATION 1 // OpenGL still works on macOS; Apple just moans
 #  include <OpenGL/gl3.h>
 #elif defined(__linux__)
+#  define SLIKUI_HAS_OPENGL 1
 #  define GL_GLEXT_PROTOTYPES 1
 #  include <GL/gl.h>
 #  include <GL/glext.h>
+#elif defined(_WIN32)
+   // No OpenglSink on Windows yet (see above): nothing below compiles.
 #else
 #  error \
 "slikuis OpenGL backend uses your operating system's OpenGL headers, which were not found. \
 macOS: ships with Xcode Command Line Tools (xcode-select --install). \
-Linux: sudo apt install libgl-dev (or the libglvnd equivalent for your distro). \
-Windows: install libgl/glext headers or use the software backend."
+Linux: sudo apt install libgl-dev (or the libglvnd equivalent for your distro)."
 #endif
+
+#ifdef SLIKUI_HAS_OPENGL
 
 #include <cstddef>
 #include <cstdint>
@@ -27888,6 +28382,8 @@ private:
 
 } // namespace slikui::opengl
 
+#endif // SLIKUI_HAS_OPENGL
+
 
 // ============================================================================
 // slikui/backends/glfw/glfw_input.hpp
@@ -27914,7 +28410,11 @@ private:
 //
 // 3. GlfwWindow (glfw_window.hpp): creates the window and owns a GlfwInput.
 //
-// attach_services(ctx, window) wires the system clipboard and cursor shapes.
+// attach_services(ctx, window) wires the system clipboard, cursor shapes and
+// the system file chooser (platform/native_file_dialog.hpp, used by
+// slikui::show_file_dialog). Define SLIKUI_NO_NATIVE_FILE_DIALOGS before
+// including this to leave the chooser out - and with it <windows.h> on
+// Windows - and keep slikui's own FileBrowser.
 //
 // Coordinates: positions are GLFW cursor coordinates (window points, the
 // logical space Context lays out in); FrameResize carries framebuffer pixels.
@@ -27936,6 +28436,673 @@ private:
 #endif
 
 #include <GLFW/glfw3.h>
+
+#ifndef SLIKUI_NO_NATIVE_FILE_DIALOGS
+// ============================================================================
+// slikui/platform/native_file_dialog.hpp
+// ============================================================================
+// slikui/platform/native_file_dialog.hpp - the system file chooser, without
+// SDL: a FileDialogHost for Context::set_file_dialog_host.
+//
+//   ctx.set_file_dialog_host(slikui::native::file_dialog_host(parent));
+//
+// The GLFW backend's attach_services does this for you (see glfw_input.hpp);
+// SDL apps use SDL's own chooser instead (sdl_input.hpp). `parent` is the
+// window to keep the chooser over: an HWND on Windows, an NSWindow* on macOS,
+// an X11 window id on Linux (cast to void*), or null.
+//
+//   Windows  IFileOpenDialog / IFileSaveDialog. COM is loaded at run time
+//            from ole32.dll, so there is nothing extra to link. Blocks until
+//            the user closes it.
+//   macOS    NSOpenPanel / NSSavePanel through the Objective-C runtime (no
+//            .mm file). The runtime is looked up at run time, so there is
+//            nothing extra to link; AppKit must be loaded (GLFW and SDL load
+//            it), else the host declines. Blocks until closed; main thread
+//            only.
+//   Linux    zenity, or kdialog (preferred on KDE), run as a child process
+//   (POSIX)  and waited for on a background thread, so the app keeps
+//            drawing. Neither installed: the host declines and slikui opens
+//            its FileBrowser.
+//
+// Filters: Windows, zenity and kdialog take the globs as given; macOS
+// filters by extension (see filter_extensions), and shows every file when a
+// pattern has none.
+
+// (already included above: slikui/core/file_dialog.hpp)
+
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+#if defined(_WIN32)
+#  define SLIKUI_NATIVE_DIALOG_WIN32 1
+#elif defined(__APPLE__)
+#  include <TargetConditionals.h>
+#  if TARGET_OS_OSX
+#    define SLIKUI_NATIVE_DIALOG_COCOA 1
+#  endif
+#endif
+#if !defined(_WIN32) && (defined(__unix__) || defined(__APPLE__))
+#  define SLIKUI_NATIVE_DIALOG_POSIX 1 // the zenity / kdialog runner
+#endif
+
+#ifdef SLIKUI_NATIVE_DIALOG_WIN32
+// Keep windows.h's min/max macros and rarely used parts out of the app,
+// unless the app already asked for them.
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#    define SLIKUI_UNDEF_NOMINMAX_
+#  endif
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#    define SLIKUI_UNDEF_LEAN_
+#  endif
+#  include <windows.h>
+#  include <shobjidl.h>
+#  ifdef SLIKUI_UNDEF_NOMINMAX_
+#    undef NOMINMAX
+#    undef SLIKUI_UNDEF_NOMINMAX_
+#  endif
+#  ifdef SLIKUI_UNDEF_LEAN_
+#    undef WIN32_LEAN_AND_MEAN
+#    undef SLIKUI_UNDEF_LEAN_
+#  endif
+#  include <filesystem>
+#endif
+
+#ifdef SLIKUI_NATIVE_DIALOG_COCOA
+#  include <dlfcn.h>     // the runtime's functions are looked up, not linked
+#  include <objc/objc.h> // id, SEL, BOOL (types only)
+#endif
+
+#ifdef SLIKUI_NATIVE_DIALOG_POSIX
+#  include <cerrno>
+#  include <cstdlib>
+#  include <fcntl.h>
+#  include <spawn.h>
+#  include <sys/wait.h>
+#  include <thread>
+#  include <unistd.h>
+#  ifdef __APPLE__
+#    include <crt_externs.h> // _NSGetEnviron: `environ` is not linkable from a dylib
+#  else
+extern char** environ;
+#  endif
+#endif
+
+namespace slikui::native {
+
+// --- platform-independent pieces (tested everywhere) --------------------------------
+
+namespace detail {
+
+inline std::string join(const std::vector<std::string>& parts, const char* sep) {
+    std::string out;
+    for (const auto& p : parts) out += (out.empty() ? "" : sep) + p;
+    return out;
+}
+
+// The folder (and, for Save, file name) a chooser starts at: "dir/name",
+// "name" or "dir"; empty when the options name neither.
+inline std::string start_location(const FileDialogOptions& o) {
+    if (o.mode != FileDialogMode::Save || o.default_name.empty()) return o.start_dir;
+    if (o.start_dir.empty()) return o.default_name;
+    char last = o.start_dir.back();
+    return o.start_dir + (last == '/' || last == '\\' ? "" : "/") + o.default_name;
+}
+
+// Paths printed one per line (zenity, kdialog): blank lines and trailing
+// '\r' dropped.
+inline std::vector<std::string> split_lines(const std::string& out) {
+    std::vector<std::string> paths;
+    size_t p = 0;
+    while (p <= out.size()) {
+        size_t nl = out.find('\n', p);
+        if (nl == std::string::npos) nl = out.size();
+        std::string line = out.substr(p, nl - p);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!line.empty()) paths.push_back(std::move(line));
+        p = nl + 1;
+    }
+    return paths;
+}
+
+// zenity's command line; argv[0] is "zenity".
+inline std::vector<std::string> zenity_args(const FileDialogOptions& o) {
+    std::vector<std::string> a{"zenity", "--file-selection"};
+    if (!o.title.empty()) a.push_back("--title=" + o.title);
+    if (o.mode == FileDialogMode::Save) a.push_back("--save");
+    if (o.mode == FileDialogMode::Folder) a.push_back("--directory");
+    if (o.multiple && o.mode == FileDialogMode::Open) {
+        a.push_back("--multiple");
+        a.push_back("--separator=\n");
+    }
+    std::string at = start_location(o);
+    if (!at.empty()) {
+        // A trailing slash opens the folder rather than selecting it.
+        if (o.mode != FileDialogMode::Save || o.default_name.empty())
+            if (at.back() != '/') at += '/';
+        a.push_back("--filename=" + at);
+    }
+    if (o.mode != FileDialogMode::Folder)
+        for (const auto& f : o.filters) {
+            std::string globs = join(f.patterns, " ");
+            a.push_back("--file-filter=" + (f.name.empty() ? globs : f.name) + " | " + globs);
+        }
+    return a;
+}
+
+// kdialog's command line; argv[0] is "kdialog". `parent_xid`: an X11
+// window id to attach to, or 0.
+inline std::vector<std::string> kdialog_args(const FileDialogOptions& o,
+                                             std::uint64_t parent_xid = 0) {
+    std::vector<std::string> a{"kdialog"};
+    if (!o.title.empty()) {
+        a.push_back("--title");
+        a.push_back(o.title);
+    }
+    if (parent_xid) {
+        a.push_back("--attach");
+        a.push_back(std::to_string(parent_xid));
+    }
+    std::string at = start_location(o);
+    if (at.empty()) at = ".";
+    switch (o.mode) {
+    case FileDialogMode::Open: a.push_back("--getopenfilename"); break;
+    case FileDialogMode::Save: a.push_back("--getsavefilename"); break;
+    case FileDialogMode::Folder: a.push_back("--getexistingdirectory"); break;
+    }
+    a.push_back(at);
+    if (o.mode != FileDialogMode::Folder && !o.filters.empty()) {
+        // KDE's filter syntax: one "globs|label" per line.
+        std::vector<std::string> lines;
+        for (const auto& f : o.filters) {
+            std::string globs = join(f.patterns, " ");
+            lines.push_back(globs + "|" + (f.name.empty() ? globs : f.name));
+        }
+        a.push_back(join(lines, "\n"));
+    }
+    if (o.multiple && o.mode == FileDialogMode::Open) {
+        a.push_back("--multiple");
+        a.push_back("--separate-output");
+    }
+    return a;
+}
+
+// IFileDialog::SetFileTypes's list: {label, "*.png;*.jpg"} per filter.
+inline std::vector<std::pair<std::string, std::string>> windows_filter_specs(
+    const FileDialogOptions& o) {
+    std::vector<std::pair<std::string, std::string>> specs;
+    if (o.mode == FileDialogMode::Folder) return specs;
+    for (const auto& f : o.filters) {
+        std::string globs = join(f.patterns, ";");
+        if (globs.empty()) continue;
+        specs.emplace_back(f.name.empty() ? globs : f.name, globs);
+    }
+    return specs;
+}
+
+// The extension a Save chooser appends when the user types none: the first
+// filter's first extension ("" when it allows every file).
+inline std::string default_extension(const FileDialogOptions& o) {
+    if (o.filters.empty()) return {};
+    std::vector<std::string> ext = filter_extensions(o.filters.front());
+    return ext.front() == "*" ? std::string{} : ext.front();
+}
+
+// Every extension the filters allow, for choosers that take one list (macOS);
+// empty when any filter allows every file.
+inline std::vector<std::string> all_extensions(const FileDialogOptions& o) {
+    std::vector<std::string> out;
+    for (const auto& f : o.filters)
+        for (auto& e : filter_extensions(f)) {
+            if (e == "*") return {};
+            bool seen = false;
+            for (const auto& x : out) seen = seen || x == e;
+            if (!seen) out.push_back(std::move(e));
+        }
+    return out;
+}
+
+} // namespace detail
+
+// --- POSIX: a chooser program on a background thread --------------------------------
+
+#ifdef SLIKUI_NATIVE_DIALOG_POSIX
+namespace detail {
+
+// The executable `name` on PATH, or "".
+inline std::string find_in_path(const char* name) {
+    const char* path = std::getenv("PATH");
+    if (!path) return {};
+    std::string all = path;
+    size_t p = 0;
+    while (p <= all.size()) {
+        size_t c = all.find(':', p);
+        if (c == std::string::npos) c = all.size();
+        std::string dir = all.substr(p, c - p);
+        if (!dir.empty()) {
+            std::string full = dir + "/" + name;
+            if (::access(full.c_str(), X_OK) == 0) return full;
+        }
+        p = c + 1;
+    }
+    return {};
+}
+
+// Starts argv[0] (an absolute path, or a name looked up on PATH) with its
+// stdout captured, and returns at once: false when it could not start.
+// A background thread waits for it, then calls `done` with the lines it
+// printed when it exits with status 0, or with nothing (a cancel).
+inline bool run_chooser_process(const std::vector<std::string>& argv, const FileDialogDone& done) {
+    if (argv.empty()) return false;
+    int fds[2];
+    if (::pipe(fds) != 0) return false;
+    ::fcntl(fds[0], F_SETFD, FD_CLOEXEC); // no other child inherits them
+    ::fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, fds[1], 1);                      // stdout -> pipe
+    posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);    // GTK chatter
+    std::vector<char*> args;
+    for (const auto& s : argv) args.push_back(const_cast<char*>(s.c_str()));
+    args.push_back(nullptr);
+#ifdef __APPLE__
+    char** env = *_NSGetEnviron();
+#else
+    char** env = environ;
+#endif
+    pid_t pid = 0;
+    int rc = posix_spawnp(&pid, args[0], &fa, nullptr, args.data(), env);
+    posix_spawn_file_actions_destroy(&fa);
+    ::close(fds[1]);
+    if (rc != 0) {
+        ::close(fds[0]);
+        return false;
+    }
+    int fd = fds[0];
+    std::thread([pid, fd, done] {
+        std::string out;
+        char buf[4096];
+        for (;;) {
+            ssize_t n = ::read(fd, buf, sizeof buf);
+            if (n > 0) out.append(buf, size_t(n));
+            else if (n < 0 && errno == EINTR) continue;
+            else break;
+        }
+        ::close(fd);
+        int status = 0;
+        pid_t w;
+        do w = ::waitpid(pid, &status, 0);
+        while (w < 0 && errno == EINTR);
+        // Status unknown (the app reaps children itself): trust the output.
+        bool ok = w == pid ? (WIFEXITED(status) && WEXITSTATUS(status) == 0) : !out.empty();
+        done(ok ? split_lines(out) : std::vector<std::string>{});
+    }).detach();
+    return true;
+}
+
+inline bool kde_desktop() {
+    const char* d = std::getenv("XDG_CURRENT_DESKTOP");
+    return d && std::string(d).find("KDE") != std::string::npos;
+}
+
+// A host that runs zenity or kdialog (kdialog first on KDE).
+inline FileDialogHost subprocess_host(std::uint64_t parent_xid) {
+    return [parent_xid](const FileDialogOptions& o, FileDialogDone done) -> bool {
+        std::string zenity = find_in_path("zenity"), kdialog = find_in_path("kdialog");
+        std::vector<std::vector<std::string>> tries;
+        auto add_kdialog = [&] {
+            if (kdialog.empty()) return;
+            tries.push_back(kdialog_args(o, parent_xid));
+            tries.back()[0] = kdialog;
+        };
+        if (kde_desktop()) add_kdialog();
+        if (!zenity.empty()) {
+            tries.push_back(zenity_args(o));
+            tries.back()[0] = zenity;
+        }
+        if (!kde_desktop()) add_kdialog();
+        for (const auto& argv : tries)
+            if (run_chooser_process(argv, done)) return true;
+        return false; // no chooser program: the FileBrowser opens
+    };
+}
+
+} // namespace detail
+#endif // SLIKUI_NATIVE_DIALOG_POSIX
+
+// --- Windows: IFileDialog -----------------------------------------------------------
+
+#ifdef SLIKUI_NATIVE_DIALOG_WIN32
+namespace detail {
+
+inline std::wstring widen(const std::string& s) {
+    if (s.empty()) return {};
+    int n = ::MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
+    std::wstring w(size_t(n > 0 ? n : 0), L'\0');
+    if (n > 0) ::MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), w.data(), n);
+    return w;
+}
+inline std::string narrow(const wchar_t* w) {
+    int n = ::WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return {};
+    std::string s(size_t(n - 1), '\0');
+    ::WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+// COM entry points, looked up at run time: nothing to link (ole32/uuid).
+struct Com {
+    using CoInitializeExFn = HRESULT(WINAPI*)(LPVOID, DWORD);
+    using CoUninitializeFn = void(WINAPI*)();
+    using CoCreateInstanceFn = HRESULT(WINAPI*)(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID*);
+    using CoTaskMemFreeFn = void(WINAPI*)(LPVOID);
+    using CreateItemFn = HRESULT(WINAPI*)(PCWSTR, IBindCtx*, REFIID, void**);
+    CoInitializeExFn init = nullptr;
+    CoUninitializeFn uninit = nullptr;
+    CoCreateInstanceFn create = nullptr;
+    CoTaskMemFreeFn task_free = nullptr;
+    CreateItemFn item_from_path = nullptr; // shell32: SHCreateItemFromParsingName
+    bool ok() const { return init && uninit && create && task_free; }
+
+    static const Com& get() {
+        static const Com com = [] {
+            Com c;
+            if (HMODULE ole = ::LoadLibraryW(L"ole32.dll")) {
+                c.init = reinterpret_cast<CoInitializeExFn>(
+                    reinterpret_cast<void*>(::GetProcAddress(ole, "CoInitializeEx")));
+                c.uninit = reinterpret_cast<CoUninitializeFn>(
+                    reinterpret_cast<void*>(::GetProcAddress(ole, "CoUninitialize")));
+                c.create = reinterpret_cast<CoCreateInstanceFn>(
+                    reinterpret_cast<void*>(::GetProcAddress(ole, "CoCreateInstance")));
+                c.task_free = reinterpret_cast<CoTaskMemFreeFn>(
+                    reinterpret_cast<void*>(::GetProcAddress(ole, "CoTaskMemFree")));
+            }
+            if (HMODULE shell = ::LoadLibraryW(L"shell32.dll"))
+                c.item_from_path = reinterpret_cast<CreateItemFn>(reinterpret_cast<void*>(
+                    ::GetProcAddress(shell, "SHCreateItemFromParsingName")));
+            return c;
+        }();
+        return com;
+    }
+};
+
+// The class and interface ids, defined here so uuid.lib is not needed.
+inline constexpr GUID kClsidFileOpenDialog = {
+    0xDC1C5A9C, 0xE88A, 0x4DDE, {0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7}};
+inline constexpr GUID kClsidFileSaveDialog = {
+    0xC0B4E2F3, 0xBA21, 0x4773, {0x8D, 0xBA, 0x33, 0x5E, 0xC9, 0x46, 0xEB, 0x8B}};
+inline constexpr GUID kIidFileOpenDialog = {
+    0xD57C7288, 0xD4AD, 0x4768, {0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60}};
+inline constexpr GUID kIidFileSaveDialog = {
+    0x84BCCD23, 0x5FDE, 0x4CDB, {0xAE, 0xA4, 0xAF, 0x64, 0xB8, 0x3D, 0x78, 0xAB}};
+inline constexpr GUID kIidShellItem = {
+    0x43826D1E, 0xE718, 0x42EE, {0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE}};
+
+// Shows the chooser and waits. False when COM or the dialog is unavailable.
+inline bool show_windows_dialog(const FileDialogOptions& o, HWND parent,
+                                std::vector<std::string>& paths) {
+    const Com& com = Com::get();
+    if (!com.ok()) return false;
+    HRESULT init = com.init(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    // S_OK / S_FALSE: ours to balance. RPC_E_CHANGED_MODE: the thread is
+    // already in another apartment; the dialog works there too.
+    const bool uninit = SUCCEEDED(init);
+    const bool save = o.mode == FileDialogMode::Save;
+    IFileDialog* dlg = nullptr;
+    HRESULT hr = com.create(save ? kClsidFileSaveDialog : kClsidFileOpenDialog, nullptr,
+                            CLSCTX_INPROC_SERVER, save ? kIidFileSaveDialog : kIidFileOpenDialog,
+                            reinterpret_cast<void**>(&dlg));
+    if (FAILED(hr) || !dlg) {
+        if (uninit) com.uninit();
+        return false;
+    }
+
+    FILEOPENDIALOGOPTIONS opts = 0;
+    dlg->GetOptions(&opts);
+    opts |= FOS_FORCEFILESYSTEM;
+    if (o.mode == FileDialogMode::Open) {
+        opts |= FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST;
+        if (o.multiple) opts |= FOS_ALLOWMULTISELECT;
+    }
+    if (o.mode == FileDialogMode::Folder) opts |= FOS_PICKFOLDERS | FOS_PATHMUSTEXIST;
+    if (save) opts |= FOS_OVERWRITEPROMPT;
+    dlg->SetOptions(opts);
+    if (!o.title.empty()) dlg->SetTitle(widen(o.title).c_str());
+
+    // The spec strings must outlive Show().
+    std::vector<std::pair<std::wstring, std::wstring>> wspecs;
+    for (const auto& s : windows_filter_specs(o)) wspecs.emplace_back(widen(s.first), widen(s.second));
+    std::vector<COMDLG_FILTERSPEC> specs;
+    for (const auto& s : wspecs) specs.push_back({s.first.c_str(), s.second.c_str()});
+    if (!specs.empty()) {
+        dlg->SetFileTypes(UINT(specs.size()), specs.data());
+        dlg->SetFileTypeIndex(1);
+    }
+    if (save) {
+        std::string ext = default_extension(o);
+        if (!ext.empty()) dlg->SetDefaultExtension(widen(ext).c_str());
+        if (!o.default_name.empty()) dlg->SetFileName(widen(o.default_name).c_str());
+    }
+    if (!o.start_dir.empty() && com.item_from_path) {
+        std::error_code ec;
+        std::wstring dir = std::filesystem::absolute(widen(o.start_dir), ec).wstring();
+        IShellItem* folder = nullptr;
+        if (!ec && SUCCEEDED(com.item_from_path(dir.c_str(), nullptr, kIidShellItem,
+                                                reinterpret_cast<void**>(&folder))) && folder) {
+            dlg->SetFolder(folder);
+            folder->Release();
+        }
+    }
+
+    auto item_path = [&](IShellItem* item) {
+        PWSTR w = nullptr;
+        if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &w)) && w) {
+            paths.push_back(narrow(w));
+            com.task_free(w);
+        }
+    };
+    hr = dlg->Show(parent); // HRESULT_FROM_WIN32(ERROR_CANCELLED) on cancel
+    if (SUCCEEDED(hr)) {
+        if (o.mode == FileDialogMode::Open && o.multiple) {
+            IShellItemArray* items = nullptr;
+            if (SUCCEEDED(static_cast<IFileOpenDialog*>(dlg)->GetResults(&items)) && items) {
+                DWORD n = 0;
+                items->GetCount(&n);
+                for (DWORD i = 0; i < n; ++i) {
+                    IShellItem* item = nullptr;
+                    if (SUCCEEDED(items->GetItemAt(i, &item)) && item) {
+                        item_path(item);
+                        item->Release();
+                    }
+                }
+                items->Release();
+            }
+        } else {
+            IShellItem* item = nullptr;
+            if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+                item_path(item);
+                item->Release();
+            }
+        }
+    }
+    dlg->Release();
+    if (uninit) com.uninit();
+    return true;
+}
+
+} // namespace detail
+#endif // SLIKUI_NATIVE_DIALOG_WIN32
+
+// --- macOS: NSOpenPanel / NSSavePanel -----------------------------------------------
+
+#ifdef SLIKUI_NATIVE_DIALOG_COCOA
+namespace detail {
+
+// The Objective-C runtime's entry points, found in the running process:
+// an app that links only libglfw.dylib has no direct link to libobjc.
+struct ObjcRuntime {
+    void* msg_send = nullptr; // objc_msgSend, cast per call
+    void* (*get_class)(const char*) = nullptr;
+    SEL (*sel)(const char*) = nullptr;
+    bool ok() const { return msg_send && get_class && sel; }
+    static const ObjcRuntime& get() {
+        static const ObjcRuntime rt = [] {
+            ObjcRuntime r;
+            r.msg_send = ::dlsym(RTLD_DEFAULT, "objc_msgSend");
+            r.get_class = reinterpret_cast<void* (*)(const char*)>(
+                ::dlsym(RTLD_DEFAULT, "objc_getClass"));
+            r.sel = reinterpret_cast<SEL (*)(const char*)>(::dlsym(RTLD_DEFAULT, "sel_registerName"));
+            return r;
+        }();
+        return rt;
+    }
+};
+
+// objc_msgSend, cast to the real signature (required on arm64).
+template <class R, class... A>
+inline R objc_send(id obj, const char* sel, A... args) {
+    using Fn = R (*)(id, SEL, A...);
+    const ObjcRuntime& rt = ObjcRuntime::get();
+    return reinterpret_cast<Fn>(rt.msg_send)(obj, rt.sel(sel), args...);
+}
+inline id ns_class(const char* name) {
+    const ObjcRuntime& rt = ObjcRuntime::get();
+    return rt.ok() ? static_cast<id>(rt.get_class(name)) : nullptr;
+}
+inline id ns_string(const std::string& s) {
+    return objc_send<id>(ns_class("NSString"), "stringWithUTF8String:", s.c_str());
+}
+inline std::string url_path(id url) {
+    id path = url ? objc_send<id>(url, "path") : nullptr;
+    const char* c = path ? objc_send<const char*>(path, "UTF8String") : nullptr;
+    return c ? std::string(c) : std::string{};
+}
+
+// Shows the panel and waits. False off the main thread or without AppKit.
+inline bool show_cocoa_panel(const FileDialogOptions& o, id parent,
+                             std::vector<std::string>& paths) {
+    if (!ns_class("NSOpenPanel")) return false; // no runtime, or AppKit not loaded
+    if (!objc_send<BOOL>(ns_class("NSThread"), "isMainThread")) return false;
+    id pool = objc_send<id>(objc_send<id>(ns_class("NSAutoreleasePool"), "alloc"), "init");
+    objc_send<id>(ns_class("NSApplication"), "sharedApplication");
+    const bool save = o.mode == FileDialogMode::Save;
+    id panel = save ? objc_send<id>(ns_class("NSSavePanel"), "savePanel")
+                    : objc_send<id>(ns_class("NSOpenPanel"), "openPanel");
+    if (!save) {
+        objc_send<void>(panel, "setCanChooseFiles:", BOOL(o.mode == FileDialogMode::Open));
+        objc_send<void>(panel, "setCanChooseDirectories:", BOOL(o.mode == FileDialogMode::Folder));
+        objc_send<void>(panel, "setAllowsMultipleSelection:",
+                        BOOL(o.multiple && o.mode == FileDialogMode::Open));
+    }
+    objc_send<void>(panel, "setCanCreateDirectories:", BOOL(YES));
+    if (!o.title.empty()) {
+        // Panels have no visible title bar: the message line shows it.
+        objc_send<void>(panel, "setTitle:", ns_string(o.title));
+        objc_send<void>(panel, "setMessage:", ns_string(o.title));
+    }
+    if (!o.start_dir.empty()) {
+        id url = objc_send<id>(ns_class("NSURL"), "fileURLWithPath:isDirectory:",
+                               ns_string(o.start_dir), BOOL(YES));
+        if (url) objc_send<void>(panel, "setDirectoryURL:", url);
+    }
+    if (save && !o.default_name.empty())
+        objc_send<void>(panel, "setNameFieldStringValue:", ns_string(o.default_name));
+
+    std::vector<std::string> exts = o.mode == FileDialogMode::Folder
+                                        ? std::vector<std::string>{}
+                                        : all_extensions(o);
+    if (!exts.empty()) {
+        id list = objc_send<id>(ns_class("NSMutableArray"), "array");
+        if (id uttype = ns_class("UTType")) { // macOS 11+
+            for (const auto& e : exts)
+                if (id t = objc_send<id>(uttype, "typeWithFilenameExtension:", ns_string(e)))
+                    objc_send<void>(list, "addObject:", t);
+            if (objc_send<unsigned long>(list, "count") > 0)
+                objc_send<void>(panel, "setAllowedContentTypes:", list);
+        } else {
+            for (const auto& e : exts) objc_send<void>(list, "addObject:", ns_string(e));
+            objc_send<void>(panel, "setAllowedFileTypes:", list);
+        }
+    }
+
+    long response = objc_send<long>(panel, "runModal"); // app-modal
+    if (response == 1) { // NSModalResponseOK
+        if (save) {
+            std::string p = url_path(objc_send<id>(panel, "URL"));
+            if (!p.empty()) paths.push_back(std::move(p));
+        } else {
+            id urls = objc_send<id>(panel, "URLs");
+            unsigned long n = urls ? objc_send<unsigned long>(urls, "count") : 0;
+            for (unsigned long i = 0; i < n; ++i) {
+                std::string p = url_path(objc_send<id>(urls, "objectAtIndex:", i));
+                if (!p.empty()) paths.push_back(std::move(p));
+            }
+        }
+    }
+    if (parent) objc_send<void>(parent, "makeKeyAndOrderFront:", id(nullptr));
+    objc_send<void>(pool, "drain");
+    return true;
+}
+
+} // namespace detail
+#endif // SLIKUI_NATIVE_DIALOG_COCOA
+
+// --- the host -------------------------------------------------------------------------
+
+// True when this platform has a native chooser here (an empty host is
+// returned otherwise, and show_file_dialog uses the FileBrowser).
+inline constexpr bool has_file_dialog_host() {
+#if defined(SLIKUI_NATIVE_DIALOG_WIN32) || defined(SLIKUI_NATIVE_DIALOG_COCOA) || \
+    defined(SLIKUI_NATIVE_DIALOG_POSIX)
+    return true;
+#else
+    return false;
+#endif
+}
+
+// The system chooser as a FileDialogHost, kept over `parent` (see the top
+// of this file). Windows and macOS answer before returning; Linux answers
+// from a background thread. Install it with Context::set_file_dialog_host.
+inline FileDialogHost file_dialog_host(void* parent = nullptr) {
+#if defined(SLIKUI_NATIVE_DIALOG_WIN32)
+    HWND hwnd = static_cast<HWND>(parent);
+    return [hwnd](const FileDialogOptions& o, FileDialogDone done) -> bool {
+        std::vector<std::string> paths;
+        if (!detail::show_windows_dialog(o, hwnd, paths)) return false;
+        done(std::move(paths));
+        return true;
+    };
+#elif defined(SLIKUI_NATIVE_DIALOG_COCOA)
+    id window = static_cast<id>(parent);
+    return [window](const FileDialogOptions& o, FileDialogDone done) -> bool {
+        std::vector<std::string> paths;
+        if (!detail::show_cocoa_panel(o, window, paths)) return false;
+        done(std::move(paths));
+        return true;
+    };
+#elif defined(SLIKUI_NATIVE_DIALOG_POSIX)
+    return detail::subprocess_host(std::uint64_t(reinterpret_cast<std::uintptr_t>(parent)));
+#else
+    (void)parent;
+    return {};
+#endif
+}
+
+} // namespace slikui::native
+
+// The native window, for keeping the chooser over it. Declared here rather
+// than through <GLFW/glfw3native.h>, which on macOS drags in
+// ApplicationServices (and its global Rect / Point types). Linux passes no
+// parent: X11 headers are worse still, and only kdialog would use it.
+#  if defined(_WIN32)
+extern "C" GLFWAPI HWND glfwGetWin32Window(GLFWwindow* window);
+#  elif defined(SLIKUI_NATIVE_DIALOG_COCOA)
+extern "C" GLFWAPI id glfwGetCocoaWindow(GLFWwindow* window);
+#  endif
+#endif
 
 #include <algorithm>
 #include <optional>
@@ -28154,7 +29321,32 @@ inline std::optional<Event> focus_event(int focused) {
 
 // --- host services ------------------------------------------------------------------
 
-// System clipboard + cursor shapes for `window`. Call once per Context.
+#ifndef SLIKUI_NO_NATIVE_FILE_DIALOGS
+// The system file chooser (native::file_dialog_host) kept over `window`.
+// Each answer also wakes glfwWaitEvents, so an app that sleeps between
+// events still ticks and receives it.
+inline FileDialogHost file_dialog_host(GLFWwindow* window) {
+    void* parent = nullptr;
+#  if defined(_WIN32)
+    parent = window ? static_cast<void*>(glfwGetWin32Window(window)) : nullptr;
+#  elif defined(SLIKUI_NATIVE_DIALOG_COCOA)
+    parent = window ? static_cast<void*>(glfwGetCocoaWindow(window)) : nullptr;
+#  else
+    (void)window;
+#  endif
+    FileDialogHost inner = native::file_dialog_host(parent);
+    if (!inner) return {};
+    return [inner](const FileDialogOptions& o, FileDialogDone done) {
+        return inner(o, [done](std::vector<std::string> paths) {
+            done(std::move(paths));
+            glfwPostEmptyEvent(); // any thread
+        });
+    };
+}
+#endif
+
+// System clipboard, cursor shapes and file chooser for `window`. Call once
+// per Context.
 inline void attach_services(Context& ctx, GLFWwindow* window) {
     ctx.set_clipboard_source([] {
         const char* s = glfwGetClipboardString(nullptr);
@@ -28186,6 +29378,9 @@ inline void attach_services(Context& ctx, GLFWwindow* window) {
         }
         glfwSetCursor(window, slot == 0 ? nullptr : cursors.get(shape, slot));
     });
+#ifndef SLIKUI_NO_NATIVE_FILE_DIALOGS
+    ctx.set_file_dialog_host(file_dialog_host(window));
+#endif
 }
 
 // --- GlfwInput: callbacks on an existing window ---------------------------------------
@@ -28344,7 +29539,7 @@ namespace slikui::glfw {
 //   slikui::opengl::OpenglSink sink;   // system OpenGL (see opengl.hpp)
 //   sink.init();
 //   slikui::Context ctx(sink);
-//   win.attach(ctx);                    // clipboard + cursor shapes
+//   win.attach(ctx);                    // clipboard, cursors, file chooser
 //   while (!win.should_close()) {
 //       win.dispatch(ctx);              // poll + translate events
 //       ctx.set_frame_size(win.point_size());
@@ -28437,7 +29632,7 @@ public:
     GLFWwindow* handle() { return window_; }
 
     // Wire host services that live on the window (system clipboard, cursor
-    // shapes). Call once after creating the Context.
+    // shapes, file chooser). Call once after creating the Context.
     void attach(Context& ctx) { attach_services(ctx, window_); }
 
 private:
@@ -28483,7 +29678,9 @@ private:
 // 3. SdlWindow (sdl_window.hpp): creates the window + GL context and owns an
 //    SdlInput.
 //
-// attach_services(ctx, window) wires the system clipboard and cursor shapes.
+// attach_services(ctx, window) wires the system clipboard, cursor shapes and
+// SDL's native file chooser (used by slikui::show_file_dialog). Define
+// SLIKUI_NO_NATIVE_FILE_DIALOGS to keep slikui's own FileBrowser instead.
 //
 // Coordinates: SDL3 reports mouse positions in window coordinates (points),
 // the logical space Context lays out in; FrameResize carries framebuffer
@@ -28503,6 +29700,7 @@ private:
 
 #include <SDL3/SDL.h>
 
+#include <atomic>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -28678,10 +29876,104 @@ inline bool translate(const SDL_Event& e, std::vector<Event>& out) {
     return true;
 }
 
+// --- native file chooser -------------------------------------------------------------
+
+// SDL's filter list for `o`: one {name, "png;jpg"} per FileFilter (see
+// filter_extensions; "*" is every file). The entries point into `names`
+// and `patterns`, which must outlive them.
+struct DialogFilters {
+    std::vector<std::string> names, patterns;
+    std::vector<SDL_DialogFileFilter> list;
+};
+inline void build_dialog_filters(const FileDialogOptions& o, DialogFilters& out) {
+    out.names.clear();
+    out.patterns.clear();
+    out.list.clear();
+    for (const auto& f : o.filters) {
+        std::string joined;
+        for (const auto& e : filter_extensions(f)) joined += (joined.empty() ? "" : ";") + e;
+        out.names.push_back(f.name.empty() ? joined : f.name);
+        out.patterns.push_back(std::move(joined));
+    }
+    for (size_t i = 0; i < out.names.size(); ++i) // after: no reallocation now
+        out.list.push_back({out.names[i].c_str(), out.patterns[i].c_str()});
+}
+
+// A FileDialogHost on SDL's native chooser (SDL_ShowFileDialogWithProperties:
+// the platform dialog, or the xdg portal / zenity on Linux), modal to
+// `parent` when given. SDL answers through a callback, possibly on another
+// thread; slikui hands the result to the app during tick. When SDL fails
+// while starting the chooser (nothing to show it with), the host declines
+// and slikui opens its FileBrowser instead. Call from the main thread.
+inline FileDialogHost file_dialog_host(SDL_Window* parent = nullptr) {
+    return [parent](const FileDialogOptions& o, FileDialogDone done) -> bool {
+        // Lives until both the call and SDL's callback are finished with it
+        // (SDL reads the filters until the callback).
+        struct Request {
+            FileDialogDone done;
+            DialogFilters filters;
+            SDL_PropertiesID props = 0;
+            std::atomic<int> refs{2};
+            std::atomic<bool> in_call{true}, failed_in_call{false};
+            void release() {
+                if (--refs > 0) return;
+                SDL_DestroyProperties(props);
+                delete this;
+            }
+            static void SDLCALL answer(void* ud, const char* const* files, int /*filter*/) {
+                auto* rq = static_cast<Request*>(ud);
+                if (!files) {
+                    // SDL could not show a chooser. While starting: decline
+                    // (the FileBrowser opens). Later: a cancel.
+                    if (rq->in_call) rq->failed_in_call = true;
+                    else rq->done({});
+                } else {
+                    std::vector<std::string> paths;
+                    for (; *files; ++files) paths.emplace_back(*files);
+                    rq->done(std::move(paths)); // empty: cancelled
+                }
+                rq->release();
+            }
+        };
+        auto* rq = new Request;
+        rq->done = std::move(done);
+        build_dialog_filters(o, rq->filters);
+        std::string location = o.start_dir;
+        if (o.mode == FileDialogMode::Save && !o.default_name.empty())
+            location = location.empty() ? o.default_name
+                                        : location + "/" + o.default_name;
+
+        SDL_PropertiesID props = rq->props = SDL_CreateProperties();
+        if (!rq->filters.list.empty()) {
+            SDL_SetPointerProperty(props, SDL_PROP_FILE_DIALOG_FILTERS_POINTER,
+                                   rq->filters.list.data());
+            SDL_SetNumberProperty(props, SDL_PROP_FILE_DIALOG_NFILTERS_NUMBER,
+                                  Sint64(rq->filters.list.size()));
+        }
+        if (parent) SDL_SetPointerProperty(props, SDL_PROP_FILE_DIALOG_WINDOW_POINTER, parent);
+        if (!location.empty())
+            SDL_SetStringProperty(props, SDL_PROP_FILE_DIALOG_LOCATION_STRING, location.c_str());
+        if (!o.title.empty())
+            SDL_SetStringProperty(props, SDL_PROP_FILE_DIALOG_TITLE_STRING, o.title.c_str());
+        SDL_SetBooleanProperty(props, SDL_PROP_FILE_DIALOG_MANY_BOOLEAN,
+                               o.multiple && o.mode == FileDialogMode::Open);
+        SDL_FileDialogType type = o.mode == FileDialogMode::Save     ? SDL_FILEDIALOG_SAVEFILE
+                                  : o.mode == FileDialogMode::Folder ? SDL_FILEDIALOG_OPENFOLDER
+                                                                     : SDL_FILEDIALOG_OPENFILE;
+        SDL_ShowFileDialogWithProperties(type, &Request::answer, rq, props);
+        rq->in_call = false;
+        bool accepted = !rq->failed_in_call;
+        // Declined: `done` is never called (slikui ignores it anyway).
+        rq->release();
+        return accepted;
+    };
+}
+
 // --- host services ------------------------------------------------------------------
 
-// System clipboard + cursor shapes. SDL's clipboard and cursor are global,
-// so no window is needed. Call once per Context.
+// System clipboard + cursor shapes, plus SDL's native file chooser (no
+// parent window: see the overload). SDL's clipboard and cursor are global.
+// Call once per Context.
 inline void attach_services(Context& ctx) {
     ctx.set_clipboard_source([] {
         char* s = SDL_GetClipboardText(); // never null; "" when empty
@@ -28714,6 +30006,17 @@ inline void attach_services(Context& ctx) {
         }
         SDL_SetCursor(slot == 0 ? SDL_GetDefaultCursor() : cursors.get(shape, slot));
     });
+#ifndef SLIKUI_NO_NATIVE_FILE_DIALOGS
+    ctx.set_file_dialog_host(file_dialog_host());
+#endif
+}
+
+// As above, with file choosers modal to `window`.
+inline void attach_services(Context& ctx, SDL_Window* window) {
+    attach_services(ctx);
+#ifndef SLIKUI_NO_NATIVE_FILE_DIALOGS
+    ctx.set_file_dialog_host(file_dialog_host(window));
+#endif
 }
 
 // --- SdlInput: one window's events ------------------------------------------------------
@@ -28789,7 +30092,7 @@ namespace slikui::sdl {
 //   slikui::opengl::OpenglSink sink;   // system OpenGL (see opengl.hpp)
 //   sink.init();
 //   slikui::Context ctx(sink);
-//   win.attach(ctx);                    // clipboard + cursor shapes
+//   win.attach(ctx);                    // clipboard, cursors, file chooser
 //   while (!win.should_close()) {
 //       win.dispatch(ctx);              // pump + translate events
 //       sink.set_scale(win.ui_scale());
@@ -28904,9 +30207,9 @@ public:
     SDL_Window* handle() { return window_; }
     SDL_GLContext gl_context() { return gl_; }
 
-    // Wire host services (system clipboard, cursor shapes). Call once after
-    // creating the Context.
-    void attach(Context& ctx) { attach_services(ctx); }
+    // Wire host services (system clipboard, cursor shapes, a file chooser
+    // modal to this window). Call once after creating the Context.
+    void attach(Context& ctx) { attach_services(ctx, window_); }
 
 private:
     SDL_Window* window_ = nullptr;

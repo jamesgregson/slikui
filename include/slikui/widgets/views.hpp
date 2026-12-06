@@ -63,7 +63,25 @@ public:
     // Reveal a laid-out descendant (or a row rect: TreeView::row_rect).
     float scroll_to(const Widget& w) { return scroll_into_view(w.bounds); }
 
-    Size measure(const Constraints& c) override { return c.clamp({hint_w_, hint_h_}); }
+    // Size to the content instead of hint_w_ / hint_h_: as tall as the
+    // content up to `max_height` (logical px), as wide as it plus the
+    // insets and, when it scrolls, the scrollbar gutter - e.g. a popup list
+    // that scrolls past a dozen rows. 0 (the default) uses the hints.
+    ScrollArea& set_fit_content(float max_height) {
+        fit_max_h_ = std::fmax(max_height, 0.f);
+        return *this;
+    }
+    float fit_content() const { return fit_max_h_; }
+
+    Size measure(const Constraints& c) override {
+        if (fit_max_h_ <= 0) return c.clamp({hint_w_, hint_h_});
+        const float insets = content_inset_l_ + content_inset_r_;
+        Size s = content_->measure(
+            Constraints::loose({std::fmax(c.max.x - insets, 0.f), kInfinite}));
+        float h = std::fmin(std::fmin(s.h, fit_max_h_), c.max.y);
+        float w = s.w + insets + (s.h > h ? kBarGap + bar_w_ + 2.f : 0.f);
+        return c.clamp({w, h});
+    }
 
     void arrange(const Rect& area) override {
         bounds = area;
@@ -187,6 +205,7 @@ public:
 private:
     Column* content_ = nullptr;
     float scroll_y_ = 0, max_scroll_ = 0, content_height_ = 0;
+    float fit_max_h_ = 0;  // set_fit_content: 0 = size from the hints
     static constexpr float kBarGap = 6; // content -> thumb
     float bar_w_ = 8;           // thumb width; sits 2px from the right edge
     float content_inset_l_ = 2; // breathing room inside the clip rect
@@ -201,6 +220,12 @@ private:
 // Keyboard (when focused): Up/Down move the selection, Home/End jump to the
 // ends, PageUp/PageDown move by a viewport of rows; each move fires
 // on_select and scrolls the row into view. Enter or Space fires on_activate.
+//
+// Multi-select (set_multi_select): Ctrl/Cmd-click toggles a row, Shift-click
+// selects the range from the last row clicked, Shift with the move keys
+// extends that range, and Ctrl/Cmd+A selects every row. selected() is then
+// the lead row - the one last clicked or moved to - and selection() lists
+// every selected row.
 // ---------------------------------------------------------------------------
 class ListView : public Widget {
 public:
@@ -208,18 +233,68 @@ public:
 
     ListView& set_items(std::vector<std::string> items) {
         items_ = std::move(items);
+        marked_.resize(items_.size(), false);
         valid_ = false;
         return *this;
     }
+    // Selects the single row `index` (-1: none), clearing a multi-selection.
     ListView& set_selected(long index, bool fire_callback = false) {
         const bool changed = index != selected_;
         selected_ = index;
+        anchor_ = index;
+        set_marks_single(index);
         if (fire_callback && changed && index >= 0 && size_t(index) < items_.size() && on_select_)
             on_select_(size_t(index));
         return *this;
     }
     long selected() const { return selected_; }
     ListView& on_select(std::function<void(size_t)> f) { on_select_ = std::move(f); return *this; }
+
+    // Multi-select is off by default. Turning it off keeps only the lead row.
+    ListView& set_multi_select(bool on) {
+        multi_ = on;
+        if (!on) set_marks_single(selected_);
+        return *this;
+    }
+    bool multi_select() const { return multi_; }
+    // The selected rows, ascending. Without multi-select: selected(), if any.
+    std::vector<size_t> selection() const {
+        std::vector<size_t> out;
+        if (!multi_) {
+            if (selected_ >= 0 && size_t(selected_) < items_.size()) out.push_back(size_t(selected_));
+            return out;
+        }
+        for (size_t i = 0; i < marked_.size(); ++i)
+            if (marked_[i]) out.push_back(i);
+        return out;
+    }
+    bool is_selected(size_t index) const {
+        if (!multi_) return long(index) == selected_;
+        return index < marked_.size() && marked_[index];
+    }
+    // Replaces the selection (multi-select only keeps more than one row);
+    // the last row given becomes the lead. Out-of-range rows are ignored.
+    ListView& set_selection(const std::vector<size_t>& rows, bool fire_callback = false) {
+        const std::vector<size_t> before = selection();
+        marked_.assign(items_.size(), false);
+        long lead = -1;
+        for (size_t r : rows)
+            if (r < marked_.size()) {
+                if (!multi_) marked_.assign(marked_.size(), false);
+                marked_[r] = true;
+                lead = long(r);
+            }
+        selected_ = anchor_ = lead;
+        if (fire_callback && selection() != before && on_selection_change_)
+            on_selection_change_(selection());
+        return *this;
+    }
+    // Fires when the user changes which rows are selected (either mode),
+    // with selection().
+    ListView& on_selection_change(std::function<void(std::vector<size_t>)> f) {
+        on_selection_change_ = std::move(f);
+        return *this;
+    }
     // Double-click on an item (after its on_select for the first click), or
     // Enter / Space on the selection.
     ListView& on_activate(std::function<void(size_t)> f) { on_activate_ = std::move(f); return *this; }
@@ -255,7 +330,7 @@ public:
         size_t last = size_t(std::clamp(std::ceil((env.visible_rect.bottom() - bounds.y) / rh), 0.f, n));
         for (size_t i = first; i < last; ++i) {
             Rect row{bounds.x, bounds.y + float(i) * rh, bounds.w, rh};
-            if (long(i) == selected_) env.list.rect(row, t.accent.faded(.25f), 4);
+            if (is_selected(i)) env.list.rect(row, t.accent.faded(.25f), 4);
             else if (i == hovered_ && enabled)
                 env.list.rect(row, t.surface_alt, 4);
 
@@ -277,9 +352,24 @@ public:
         if (e.type == Event::Type::MousePress && e.button == MouseLeft && enabled && bounds.contains(e.pos)) {
             long idx = row_at(e.pos.y);
             if (idx >= 0) {
+                const std::vector<size_t> before = selection();
+                const bool toggle = multi_ && e.shortcut_mod() && !e.shift();
+                const bool extend = multi_ && e.shift() && anchor_ >= 0;
+                if (toggle) {
+                    marked_[size_t(idx)] = !marked_[size_t(idx)];
+                    anchor_ = idx;
+                } else if (extend) {
+                    select_range(anchor_, idx, e.shortcut_mod());
+                } else {
+                    anchor_ = idx;
+                    set_marks_single(idx);
+                }
                 selected_ = idx;
                 if (on_select_) on_select_(size_t(idx));
-                if ((e.clicks == 2 || single_click_activate_) && on_activate_)
+                if (selection() != before && on_selection_change_) on_selection_change_(selection());
+                // A modified click only edits the selection.
+                const bool plain = !toggle && !extend;
+                if (plain && (e.clicks == 2 || single_click_activate_) && on_activate_)
                     on_activate_(size_t(idx));
             }
             return true;
@@ -313,7 +403,13 @@ public:
 private:
     bool on_key(const Event& e) {
         long to = list_key_target(e.key, selected_, long(items_.size()), page_rows_);
-        if (to >= 0) return move_to(to);
+        if (to >= 0) return move_to(to, multi_ && e.shift());
+        if (multi_ && e.key == Key::A && e.shortcut_mod() && !e.shift()) {
+            const std::vector<size_t> before = selection();
+            marked_.assign(items_.size(), true);
+            if (selection() != before && on_selection_change_) on_selection_change_(selection());
+            return true;
+        }
         switch (e.key) {
         case Key::Enter:
         case Key::Space:
@@ -324,14 +420,34 @@ private:
             return false;
         }
     }
-    bool move_to(long idx) {
+    // Moves the lead to `idx`: the selection becomes that row, or (extend)
+    // the range from the anchor to it.
+    bool move_to(long idx, bool extend = false) {
         idx = std::clamp(idx, 0L, long(items_.size()) - 1);
+        const std::vector<size_t> before = selection();
+        if (extend && anchor_ >= 0) {
+            select_range(anchor_, idx, false);
+        } else {
+            anchor_ = idx;
+            set_marks_single(idx);
+        }
         if (idx != selected_) {
             selected_ = idx;
             if (on_select_) on_select_(size_t(idx));
         }
+        if (selection() != before && on_selection_change_) on_selection_change_(selection());
         if (ctx) ctx->reveal_rect(*this, row_rect(size_t(idx)));
         return true; // consumed even at the ends
+    }
+    // Marks rows a..b (either order); `add` keeps the other marks.
+    void select_range(long a, long b, bool add) {
+        if (!add) marked_.assign(items_.size(), false);
+        long lo = std::max(0L, std::min(a, b)), hi = std::min(long(items_.size()) - 1, std::max(a, b));
+        for (long i = lo; i <= hi; ++i) marked_[size_t(i)] = true;
+    }
+    void set_marks_single(long index) {
+        marked_.assign(items_.size(), false);
+        if (index >= 0 && size_t(index) < marked_.size()) marked_[size_t(index)] = true;
     }
 
     // Row height in logical px.
@@ -358,12 +474,16 @@ private:
 
     std::vector<std::string> items_;
     long selected_ = -1;
+    long anchor_ = -1;          // multi-select: where Shift ranges start
+    std::vector<bool> marked_;  // multi-select: selected rows (by index)
+    bool multi_ = false;
     size_t hovered_ = size_t(-1);
     bool single_click_activate_ = false;
     mutable long page_rows_ = 10; // rows on screen, from the last paint
     mutable float line_height_ = 0, natural_w_ = 100, valid_scale_ = 0;
     mutable bool valid_ = false;
     std::function<void(size_t)> on_select_, on_activate_;
+    std::function<void(std::vector<size_t>)> on_selection_change_;
 };
 
 // ---------------------------------------------------------------------------
@@ -510,6 +630,10 @@ private:
 // focus in it (Up/Down browse, Enter or a click commits, Escape closes and
 // focus returns to the Dropdown). While closed, Up/Down step the selection
 // and Home/End jump to the ends, firing on_select.
+//
+// The list shows up to max_visible_items() rows (default 12) and scrolls
+// past that - also when the window is too short - opening with the
+// selected row in view.
 // ---------------------------------------------------------------------------
 class Dropdown : public Widget {
 public:
@@ -531,10 +655,17 @@ public:
     }
     long selected() const { return selected_; }
     Dropdown& on_select(std::function<void(size_t)> f) { on_select_ = std::move(f); return *this; }
+    // Rows the popup shows before it scrolls (0: as many as the window
+    // fits). Takes effect at the next open.
+    Dropdown& set_max_visible_items(size_t n) { max_visible_ = n; return *this; }
+    size_t max_visible_items() const { return max_visible_; }
     // The open popup's list, or null while closed.
     ListView* popup_list() const {
         ListView* l = *open_list_;
-        return l && ctx && l->parent && ctx->popup_open(l->parent) ? l : nullptr;
+        if (!l || !ctx) return nullptr;
+        const Widget* top = l; // the popup panel: ScrollArea > Column > list
+        while (top->parent) top = top->parent;
+        return ctx->popup_open(top) ? l : nullptr;
     }
 
     bool focusable() const override { return true; }
@@ -647,7 +778,13 @@ private:
         panel->background_ = ctx->theme().surface;
         panel->border_ = ctx->theme().border;
         panel->draw_border_ = true;
-        auto& list = panel->add<ListView>();
+        // Rows past max_visible_ scroll. No insets: a list that fits is laid
+        // out exactly as without the ScrollArea.
+        auto& scroll = panel->add<ScrollArea>();
+        const float row_h = ctx->text_metrics().line_height + 10.f; // ListView's row
+        scroll.set_content_insets(0, 0).set_fit_content(
+            max_visible_ > 0 ? float(max_visible_) * row_h : kInfinite);
+        auto& list = scroll.add<ListView>();
         list.set_items(items_).set_selected(selected_);
         // Arrow keys only move the highlight; a click or Enter commits.
         list.set_single_click_activate(true);
@@ -657,19 +794,21 @@ private:
             ctx->close_popups();
         });
         *open_list_ = &list;
-        // Longest item decides popup width.
-        float inv = 1.f / ui_scale();
-        float w = 0;
-        for (const auto& it : items_)
-            w = std::fmax(w, ctx->font().measure_width(it, ctx->theme().s(ctx->theme().base_font_px)) * inv + 40.f);
+        // The longest item decides the width (ListView's natural size).
         ctx->push_popup(std::move(panel), {bounds.x, bounds.bottom() + 2});
-        (void)w; // width derives from ListView natural size (see Context::push_popup)
+        // Open with the selected row centred in a list that scrolls.
+        if (scroll.max_scroll() > 0 && selected_ >= 0) {
+            const Rect row = list.row_rect(size_t(selected_));
+            scroll.set_scroll_y(row.y - list.bounds.y - (scroll.bounds.h - row.h) * .5f);
+            scroll.arrange(scroll.bounds); // in place before the first paint
+        }
         if (keyboard) ctx->set_focus(&list);
     }
 
     std::vector<std::string> items_;
     std::string placeholder_;
     long selected_ = -1;
+    size_t max_visible_ = 12;
     mutable bool label_valid_ = false;
     mutable text::TextLayout label_;
     mutable float label_w_ = 0, cached_line_height_ = 0;

@@ -9,7 +9,7 @@
 //   slikui::opengl::OpenglSink sink;   // system OpenGL (see opengl.hpp)
 //   sink.init();
 //   slikui::Context ctx(sink);
-//   win.attach(ctx);                    // clipboard + cursor shapes
+//   win.attach(ctx);                    // clipboard, cursors, file chooser
 //   while (!win.should_close()) {
 //       win.dispatch(ctx);              // pump + translate events
 //       sink.set_scale(win.ui_scale());
@@ -125,9 +125,9 @@ public:
     SDL_Window* handle() { return window_; }
     SDL_GLContext gl_context() { return gl_; }
 
-    // Wire host services (system clipboard, cursor shapes). Call once after
-    // creating the Context.
-    void attach(Context& ctx) { attach_services(ctx); }
+    // Wire host services (system clipboard, cursor shapes, a file chooser
+    // modal to this window). Call once after creating the Context.
+    void attach(Context& ctx) { attach_services(ctx, window_); }
 
 private:
     SDL_Window* window_ = nullptr;

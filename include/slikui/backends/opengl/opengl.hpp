@@ -4,6 +4,12 @@
 // OpenGL.framework directly; Linux uses the glvnd/libGL dev headers with
 // GL_GLEXT_PROTOTYPES. If they're missing, install them (see #error below).
 //
+// Windows: not supported yet - its system GL stops at 1.1, and everything
+// newer must be loaded at run time. The header compiles to nothing there
+// (as the GLFW/SDL backends do without their headers), so the single-header
+// distribution still builds; use the software sink. SLIKUI_HAS_OPENGL is
+// defined where OpenglSink exists.
+//
 // GpuBatcher (render/batcher.hpp) turns the DrawList into one instance per
 // command plus scissor/texture batches; this sink uploads the instances once
 // per frame and issues one instanced draw per batch. The SDF fragment shader
@@ -24,19 +30,24 @@
 #include "slikui/render/sink.hpp"
 
 #if defined(__APPLE__)
+#  define SLIKUI_HAS_OPENGL 1
 #  define GL_SILENCE_DEPRECATION 1 // OpenGL still works on macOS; Apple just moans
 #  include <OpenGL/gl3.h>
 #elif defined(__linux__)
+#  define SLIKUI_HAS_OPENGL 1
 #  define GL_GLEXT_PROTOTYPES 1
 #  include <GL/gl.h>
 #  include <GL/glext.h>
+#elif defined(_WIN32)
+   // No OpenglSink on Windows yet (see above): nothing below compiles.
 #else
 #  error \
 "slikuis OpenGL backend uses your operating system's OpenGL headers, which were not found. \
 macOS: ships with Xcode Command Line Tools (xcode-select --install). \
-Linux: sudo apt install libgl-dev (or the libglvnd equivalent for your distro). \
-Windows: install libgl/glext headers or use the software backend."
+Linux: sudo apt install libgl-dev (or the libglvnd equivalent for your distro)."
 #endif
+
+#ifdef SLIKUI_HAS_OPENGL
 
 #include <cstddef>
 #include <cstdint>
@@ -236,3 +247,5 @@ private:
 };
 
 } // namespace slikui::opengl
+
+#endif // SLIKUI_HAS_OPENGL

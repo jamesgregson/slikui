@@ -10,7 +10,7 @@
 //   slikui::opengl::OpenglSink sink;   // system OpenGL (see opengl.hpp)
 //   sink.init();
 //   slikui::Context ctx(sink);
-//   win.attach(ctx);                    // clipboard + cursor shapes
+//   win.attach(ctx);                    // clipboard, cursors, file chooser
 //   while (!win.should_close()) {
 //       win.dispatch(ctx);              // poll + translate events
 //       ctx.set_frame_size(win.point_size());
@@ -104,7 +104,7 @@ public:
     GLFWwindow* handle() { return window_; }
 
     // Wire host services that live on the window (system clipboard, cursor
-    // shapes). Call once after creating the Context.
+    // shapes, file chooser). Call once after creating the Context.
     void attach(Context& ctx) { attach_services(ctx, window_); }
 
 private:

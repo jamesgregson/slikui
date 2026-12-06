@@ -93,6 +93,39 @@ def test_dropdown_keyboard_navigation():
     assert ui.ctx.popup_count == 0 and ui.ctx.focused is dd
 
 
+def test_dropdown_long_list_scrolls():
+    ui, root = make_ui(220, 160)
+    dd = root.add(slikui.Dropdown, items=[f"item {i}" for i in range(40)])
+    dd.set_max_visible_items(5)
+    assert dd.max_visible_items == 5
+    ui.tick(0.0, 1 / 60)
+    click(ui, center(dd))
+    lst = dd.popup_list
+    scroll = ui.ctx.popup(0).children[0]  # popup Panel > ScrollArea > list
+    assert isinstance(scroll, slikui.ScrollArea) and scroll.fit_content > 0
+    assert scroll.max_scroll > 0
+    assert abs(scroll.bounds.h - 5 * lst.row_rect(0).h) < 0.5
+    ui.handle(slikui.key_press(slikui.Key.End))  # the last row scrolls into view
+    ui.tick(1 / 60, 1 / 60)
+    r = lst.row_rect(39)
+    assert scroll.bounds.y <= r.y and r.y + r.h <= scroll.bounds.y + scroll.bounds.h + 0.5
+    click(ui, (r.x + r.w / 2, r.y + r.h / 2))
+    assert dd.selected == 39
+
+
+def test_scrollarea_fit_content():
+    ui, root = make_ui(220, 300)
+    sa = root.add(slikui.ScrollArea).set_fit_content(60)
+    for _ in range(2):
+        sa.add(slikui.Label, "row")
+    ui.tick(0.0, 1 / 60)
+    assert sa.bounds.h < 60 and sa.max_scroll == 0  # short: as tall as the rows
+    for _ in range(10):
+        sa.add(slikui.Label, "row")
+    ui.tick(1 / 60, 1 / 60)
+    assert abs(sa.bounds.h - 60) < 0.5 and sa.max_scroll > 0
+
+
 def test_accordion_click_toggles():
     ui, root = make_ui(200, 300)
     acc = root.add(slikui.Accordion, gap=4)

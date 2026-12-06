@@ -36,6 +36,8 @@ from slikui._slikui import (  # noqa: F401 - re-exported
     Dropdown,
     Expander,
     FileBrowser,
+    FileDialogOptions,
+    FileFilter,
     FontStyle,
     GroupBox,
     IRenderSink,
@@ -98,14 +100,18 @@ from slikui._slikui import (  # noqa: F401 - re-exported
     Vec4Edit,
     Widget,
     apply_preset,
+    filter_extensions,
     find_system_font,
     find_system_font_face,
     icon_name,
     paint_icon,
     shortcut_label,
+    show_file_dialog,
     theme_presets,
     use_theme,
 )
+
+FileDialogMode = FileBrowser.Mode  # the same C++ enum (FileDialogMode)
 from slikui._py import builder
 from slikui._py.app import App, GlApp
 from slikui._py.renderer import CanvasSink
@@ -188,6 +194,9 @@ __all__ = [
     "EventType",
     "Expander",
     "FileBrowser",
+    "FileDialogMode",
+    "FileDialogOptions",
+    "FileFilter",
     "FontStyle",
     "GroupBox",
     "Icon",
@@ -254,6 +263,7 @@ __all__ = [
     "__version__",
     "add",
     "apply_preset",
+    "filter_extensions",
     "find_system_font",
     "find_system_font_face",
     "focus_lost",
@@ -275,6 +285,7 @@ __all__ = [
     "set_leak_warnings",
     "set_root",
     "shortcut_label",
+    "show_file_dialog",
     "text_input",
     "text_input_str",
     "theme_presets",

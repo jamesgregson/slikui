@@ -24,7 +24,8 @@ its queue (``SDL_PollEvent``) rather than callbacks, so the levels are:
            if not inp.process(ev):
                my_app(ev)            # quit, gamepads, other windows, ...
 
-``attach_services(ctx)`` wires the system clipboard and cursor shapes.
+``attach_services(ctx)`` wires the system clipboard, cursor shapes and the
+system file chooser (used by ``slikui.show_file_dialog``).
 
 Coordinates: SDL3 reports mouse positions in window coordinates (points),
 the logical space Context lays out in; FrameResize carries framebuffer
@@ -189,8 +190,13 @@ def translate(ev):
 _CURSORS = {}
 
 
-def attach_services(ctx):
-    """System clipboard + cursor shapes on `ctx` (SDL's are global)."""
+def attach_services(ctx, native_file_dialogs=True):
+    """System clipboard, cursor shapes and file chooser on `ctx`.
+
+    The chooser is slikui's native one (Context.use_native_file_dialogs),
+    not SDL's: PySDL3's dialog callback would cross threads into Python.
+    Pass native_file_dialogs=False to keep slikui's own FileBrowser.
+    """
     s, C = _s(), slikui.Cursor
     shapes = {C.IBeam: s.SDL_SYSTEM_CURSOR_TEXT, C.Hand: s.SDL_SYSTEM_CURSOR_POINTER,
               C.Grab: s.SDL_SYSTEM_CURSOR_MOVE, C.Crosshair: s.SDL_SYSTEM_CURSOR_CROSSHAIR,
@@ -217,6 +223,8 @@ def attach_services(ctx):
     ctx.set_cursor_host(on_cursor_shape)
     ctx.set_clipboard_source(clipboard_text)
     ctx.set_clipboard_sink(set_clipboard)
+    if native_file_dialogs:
+        ctx.use_native_file_dialogs()
 
 
 # -- SdlInput ---------------------------------------------------------------------------

@@ -20,7 +20,11 @@
 //
 // 3. GlfwWindow (glfw_window.hpp): creates the window and owns a GlfwInput.
 //
-// attach_services(ctx, window) wires the system clipboard and cursor shapes.
+// attach_services(ctx, window) wires the system clipboard, cursor shapes and
+// the system file chooser (platform/native_file_dialog.hpp, used by
+// slikui::show_file_dialog). Define SLIKUI_NO_NATIVE_FILE_DIALOGS before
+// including this to leave the chooser out - and with it <windows.h> on
+// Windows - and keep slikui's own FileBrowser.
 //
 // Coordinates: positions are GLFW cursor coordinates (window points, the
 // logical space Context lays out in); FrameResize carries framebuffer pixels.
@@ -43,6 +47,19 @@
 #endif
 
 #include <GLFW/glfw3.h>
+
+#ifndef SLIKUI_NO_NATIVE_FILE_DIALOGS
+#include "slikui/platform/native_file_dialog.hpp"
+// The native window, for keeping the chooser over it. Declared here rather
+// than through <GLFW/glfw3native.h>, which on macOS drags in
+// ApplicationServices (and its global Rect / Point types). Linux passes no
+// parent: X11 headers are worse still, and only kdialog would use it.
+#  if defined(_WIN32)
+extern "C" GLFWAPI HWND glfwGetWin32Window(GLFWwindow* window);
+#  elif defined(SLIKUI_NATIVE_DIALOG_COCOA)
+extern "C" GLFWAPI id glfwGetCocoaWindow(GLFWwindow* window);
+#  endif
+#endif
 
 #include <algorithm>
 #include <optional>
@@ -261,7 +278,32 @@ inline std::optional<Event> focus_event(int focused) {
 
 // --- host services ------------------------------------------------------------------
 
-// System clipboard + cursor shapes for `window`. Call once per Context.
+#ifndef SLIKUI_NO_NATIVE_FILE_DIALOGS
+// The system file chooser (native::file_dialog_host) kept over `window`.
+// Each answer also wakes glfwWaitEvents, so an app that sleeps between
+// events still ticks and receives it.
+inline FileDialogHost file_dialog_host(GLFWwindow* window) {
+    void* parent = nullptr;
+#  if defined(_WIN32)
+    parent = window ? static_cast<void*>(glfwGetWin32Window(window)) : nullptr;
+#  elif defined(SLIKUI_NATIVE_DIALOG_COCOA)
+    parent = window ? static_cast<void*>(glfwGetCocoaWindow(window)) : nullptr;
+#  else
+    (void)window;
+#  endif
+    FileDialogHost inner = native::file_dialog_host(parent);
+    if (!inner) return {};
+    return [inner](const FileDialogOptions& o, FileDialogDone done) {
+        return inner(o, [done](std::vector<std::string> paths) {
+            done(std::move(paths));
+            glfwPostEmptyEvent(); // any thread
+        });
+    };
+}
+#endif
+
+// System clipboard, cursor shapes and file chooser for `window`. Call once
+// per Context.
 inline void attach_services(Context& ctx, GLFWwindow* window) {
     ctx.set_clipboard_source([] {
         const char* s = glfwGetClipboardString(nullptr);
@@ -293,6 +335,9 @@ inline void attach_services(Context& ctx, GLFWwindow* window) {
         }
         glfwSetCursor(window, slot == 0 ? nullptr : cursors.get(shape, slot));
     });
+#ifndef SLIKUI_NO_NATIVE_FILE_DIALOGS
+    ctx.set_file_dialog_host(file_dialog_host(window));
+#endif
 }
 
 // --- GlfwInput: callbacks on an existing window ---------------------------------------

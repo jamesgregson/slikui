@@ -11,8 +11,9 @@ ctest --test-dir build          # golden-image pixel checks included
 ```
 
 CI matrices C++ across gcc/clang/MSVC on Linux/macOS/Windows, checks that
-every header compiles standalone, runs the suite under ASan + UBSan, and
-compile-checks the GL/GLFW backends.
+every header compiles standalone, runs the suite under ASan + UBSan,
+compile-checks the GL/GLFW backends, and builds `dist/slikui.hpp` against a
+real GLFW on all three platforms.
 Python CI builds the sdist + wheels (cibuildwheel) and runs pytest inside
 each wheel.
 
@@ -44,7 +45,10 @@ repo root:
    - C++ and Python showcase `--smoke` transcripts must stay byte-identical.
      Change both twins together.
 5. **Amalgamation**: run `python tools/amalgamate.py` and commit
-   `dist/slikui.hpp`. CI doesn't rebuild it, so a stale copy ships as-is.
+   `dist/slikui.hpp`. CI doesn't rebuild it: its `dist` job fails when the
+   committed copy is stale, then builds it with GLFW on Linux, macOS and
+   Windows (`tests/dist`). To run that build locally:
+   `cmake -S tests/dist -B build-dist && cmake --build build-dist && ctest --test-dir build-dist`.
 6. **Docs**:
    - Run `python tools/doc_check.py`, and `mkdocs build --strict` if you
      edited `docs/`.

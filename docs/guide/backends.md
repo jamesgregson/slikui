@@ -19,7 +19,10 @@ Two backends ship out of the box and are the reference implementations:
   targets, or blitted into any engine. `sink.set_scale()` renders logical
   coordinates at any pixel density.
 - **`slikui::opengl::OpenglSink`** - GL 3.3 core renderer using your **system
-  OpenGL headers** (no vendored loader).
+  OpenGL headers** (no vendored loader). macOS and Linux only for now:
+  Windows' system GL stops at 1.1 and the rest must be loaded at run time,
+  so on Windows the header compiles to nothing (`SLIKUI_HAS_OPENGL` is
+  undefined) and the software sink is the way to render.
 
 Window/input layers are separate and optional: GLFW (`backends/glfw/`) and
 SDL3 (`backends/sdl/`), each split into input translation for a window you
@@ -133,7 +136,7 @@ glfwSetMouseButtonCallback(win, [](GLFWwindow* w, int b, int a, int m) {
 //     before it (yours run first) and restoring them in its destructor. It
 //     does not use the window user pointer.
 slikui::glfw::GlfwInput input(win);        // after your own glfwSet*Callback
-slikui::glfw::attach_services(ctx, win);   // clipboard + cursor shapes
+slikui::glfw::attach_services(ctx, win);   // clipboard, cursor shapes, file chooser
 while (!glfwWindowShouldClose(win)) {
     glfwPollEvents();
     input.dispatch(ctx);                   // or route input.events() yourself
@@ -150,6 +153,34 @@ Python has the same three levels in `slikui.glfw_input` (pyGLFW):
 `close()` restores; no target = queue, `take()`), and
 `attach_services(ctx, win)`.
 
+### Native file chooser
+
+`attach_services` also installs the system file chooser
+(`slikui/platform/native_file_dialog.hpp`), so `show_file_dialog` opens it.
+The chooser stays over the window on Windows and macOS.
+
+| Platform | Chooser | Notes |
+|----------|---------|-------|
+| Windows | `IFileOpenDialog` / `IFileSaveDialog` | COM is loaded at run time: nothing extra to link. Blocks until closed |
+| macOS | `NSOpenPanel` / `NSSavePanel` | Through the Objective-C runtime, looked up at run time: nothing extra to link. Blocks until closed. Filters by extension |
+| Linux | zenity, or kdialog on KDE | A child process waited on by a background thread, so the app keeps drawing. Neither installed: the `FileBrowser` opens |
+
+Each answer calls `glfwPostEmptyEvent()`, so an app that sleeps in
+`glfwWaitEvents()` wakes up to tick and receive it.
+
+On Windows the chooser needs `<windows.h>`, which slikui then includes with
+`NOMINMAX` and `WIN32_LEAN_AND_MEAN`. To leave it (and the chooser) out,
+define `SLIKUI_NO_NATIVE_FILE_DIALOGS` before including slikui;
+`show_file_dialog` then uses the `FileBrowser`. Without GLFW,
+`ctx.set_file_dialog_host(slikui::native::file_dialog_host(parent))`
+installs the same chooser.
+
+In Python, `glfw_input.attach_services(ctx, win)` and
+`sdl_input.attach_services(ctx)` call `ctx.use_native_file_dialogs(...)`;
+pass `native_file_dialogs=False` to keep the `FileBrowser`. Python SDL apps
+get slikui's chooser too, not SDL's; to use SDL's instead, see
+[SDL's chooser from Python](#sdls-chooser-from-python).
+
 ### SDL3
 
 `slikui/backends/sdl/` mirrors the GLFW layers for SDL 3.2+. SDL delivers
@@ -160,7 +191,7 @@ install or chain - you hand slikui the events you poll:
 #include <slikui/backends/sdl/sdl_input.hpp>
 
 slikui::sdl::SdlInput input(window);         // filters by window id, starts text input
-slikui::sdl::attach_services(ctx);           // clipboard + cursor shapes (global in SDL)
+slikui::sdl::attach_services(ctx, window);   // clipboard, cursor shapes, file chooser
 SDL_Event ev;
 while (SDL_PollEvent(&ev)) {
     if (!input.process(ev)) my_app(ev);      // quit, gamepads, other windows, ...
@@ -174,6 +205,16 @@ input.dispatch(ctx);                         // or route input.events() yourself
 - `SdlWindow` (`sdl_window.hpp`) creates a resizable HiDPI window with a GL
   3.3 core context and owns an `SdlInput`; `dispatch(ctx)` pumps and
   translates, `on_event` gets what slikui doesn't use.
+- **File chooser**: `attach_services` installs SDL's native chooser
+  (`SDL_ShowFileDialogWithProperties`) as the Context's file dialog host, so
+  `show_file_dialog` opens the system dialog: the platform's own on Windows
+  and macOS, the xdg portal or zenity on Linux. Pass the window to make the
+  chooser modal to it (`SdlWindow::attach` does). If SDL cannot show a
+  chooser at all, slikui opens its `FileBrowser` instead. SDL filters by
+  extension, so prefer `*.ext` patterns (see `filter_extensions`). Define
+  `SLIKUI_NO_NATIVE_FILE_DIALOGS`, or call
+  `ctx.set_file_dialog_host(nullptr)` after attaching, to keep slikui's own
+  browser.
 - **Buttons** are 1-based in SDL (LEFT=1, MIDDLE=2, RIGHT=3); `map_button`
   converts. **Keys** map by keycode, so shortcuts follow the user's layout
   (AZERTY Ctrl+Z is the key labelled Z). GLFW maps by physical position, so
@@ -183,6 +224,96 @@ input.dispatch(ctx);                         // or route input.events() yourself
   `python/examples/sdl_demo.py`. PySDL3 downloads SDL binaries unless
   `SDL_DOWNLOAD_BINARIES=0 SDL_FIND_BINARIES=1 SDL_DISABLE_METADATA=1` (use a
   system SDL3).
+
+#### SDL's chooser from Python
+
+From C++, `sdl::attach_services` uses SDL's own chooser. From Python it
+uses slikui's (the extension does not link SDL), which is the same system
+dialog on Windows and macOS. On Linux, SDL's chooser adds the xdg desktop
+portal: native KDE/GNOME dialogs, and file access from Flatpak sandboxes.
+To use it from Python, install it as the Context's file dialog host:
+
+```python
+import ctypes, os, threading
+import sdl3, slikui
+
+
+def sdl_file_dialog_host(window=None):
+    """show_file_dialog through SDL's own chooser (PySDL3)."""
+    pending = {}  # ctypes objects SDL uses until it answers
+
+    def host(options, done):
+        M = slikui.FileDialogMode
+        names, specs = [], []
+        for f in options.filters:
+            pattern = ";".join(slikui.filter_extensions(f))  # "png;jpg"
+            names.append((f.name or pattern).encode())
+            specs.append(pattern.encode())
+        filters = (sdl3.SDL_DialogFileFilter * len(names))(
+            *[sdl3.SDL_DialogFileFilter(n, s) for n, s in zip(names, specs)])
+        props = sdl3.SDL_CreateProperties()
+        key, users, lock = object(), [2], threading.Lock()
+
+        def release():  # after both SDL's call and its answer
+            with lock:
+                users[0] -= 1
+                last = users[0] == 0
+            if last:
+                sdl3.SDL_DestroyProperties(props)
+                pending.pop(key, None)
+
+        @sdl3.SDL_DialogFileCallback
+        def answer(userdata, files, filter_index):
+            paths = []
+            i = 0
+            while files and files[i]:  # files is NULL when SDL failed
+                paths.append(files[i].decode())
+                i += 1
+            done(paths)  # any thread; slikui hands it over during tick
+            release()
+
+        pending[key] = (answer, filters, names, specs)
+        if names:
+            sdl3.SDL_SetPointerProperty(props, sdl3.SDL_PROP_FILE_DIALOG_FILTERS_POINTER,
+                                        ctypes.cast(filters, ctypes.c_void_p))
+            sdl3.SDL_SetNumberProperty(props, sdl3.SDL_PROP_FILE_DIALOG_NFILTERS_NUMBER,
+                                       len(names))
+        if window:
+            sdl3.SDL_SetPointerProperty(props, sdl3.SDL_PROP_FILE_DIALOG_WINDOW_POINTER,
+                                        window)
+        location = options.start_dir
+        if options.mode == M.Save and options.default_name:
+            location = os.path.join(location, options.default_name)
+        if location:
+            sdl3.SDL_SetStringProperty(props, sdl3.SDL_PROP_FILE_DIALOG_LOCATION_STRING,
+                                       location.encode())
+        if options.title:
+            sdl3.SDL_SetStringProperty(props, sdl3.SDL_PROP_FILE_DIALOG_TITLE_STRING,
+                                       options.title.encode())
+        sdl3.SDL_SetBooleanProperty(props, sdl3.SDL_PROP_FILE_DIALOG_MANY_BOOLEAN,
+                                    options.multiple and options.mode == M.Open)
+        kind = {M.Open: sdl3.SDL_FILEDIALOG_OPENFILE, M.Save: sdl3.SDL_FILEDIALOG_SAVEFILE,
+                M.Folder: sdl3.SDL_FILEDIALOG_OPENFOLDER}[options.mode]
+        sdl3.SDL_ShowFileDialogWithProperties(kind, answer, None, props)
+        release()
+        return True
+
+    return host
+```
+
+```python
+slikui.sdl_input.attach_services(ui.ctx)
+ui.ctx.set_file_dialog_host(sdl_file_dialog_host(window))  # SDL's chooser
+slikui.show_file_dialog(ui.ctx, on_paths, filters=[("Images", ["*.png"])])
+```
+
+The host builds SDL's filter list and properties, keeps the ctypes objects
+alive until SDL answers, and passes the answer to `done`. SDL may answer on
+another thread; `done` is safe to call from any thread, and slikui delivers
+the paths to your callback on the UI thread during `tick`. While the
+chooser is open slikui blocks the app's input. A host that returns `False`
+gets the `FileBrowser` instead; one that raises sends the exception out of
+`tick`, and the request ends as a cancel (`done([])`).
 
 ### Sharing input with your scene
 
@@ -197,12 +328,13 @@ bool to_ui = pointer ? ctx.wants_mouse(e.pos) : ctx.wants_keyboard();
 ```
 
 `wants_mouse(pos)` is true during a UI press or drag (so the release comes
-back to the UI), with a modal dialog open, or over any popup, dialog or
+back to the UI), with a modal dialog or a host file chooser open, or over any popup, dialog or
 widget that is not `mouse_transparent()`. Pure layout - `Column`, `Row`,
 `Spacer` - is transparent, so a full-window layout with a docked panel lets
 the pointer through everywhere except the panel. Custom layout-only widgets
 override `mouse_transparent()` to return true (Python too).
-`wants_keyboard()` is true when a widget has focus or a modal is open.
+`wants_keyboard()` is true when a widget has focus, a modal is open, or a
+host file chooser is open.
 `examples/06_sdl_opengl` and `python/examples/glfw_demo.py` route this way.
 
 ## A minimal new sink (sketch)
