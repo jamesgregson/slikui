@@ -22,12 +22,20 @@
 //
 //      slikui::sdl::SdlInput input(window);
 //      while (SDL_PollEvent(&ev)) { input.process(ev); my_app(ev); }
-//      input.dispatch(ctx);                          // or input.events()
+//      input.dispatch(ctx);                  // or input.events() + drops()
+//
+// Files dragged in from the desktop: SDL sends one DROP_FILE per file
+// between DROP_BEGIN and DROP_COMPLETE, and DROP_POSITION while dragging.
+// translate() leaves these alone; DropCollector (which SdlInput uses) turns
+// them into FileDropEvents - drag-over positions, so the target is
+// highlighted, and one drop with every path. Dropped text is not handled.
 //
 // 3. SdlWindow (sdl_window.hpp): creates the window + GL context and owns an
 //    SdlInput.
 //
-// attach_services(ctx, window) wires the system clipboard and cursor shapes.
+// attach_services(ctx, window) wires the system clipboard, cursor shapes and
+// SDL's native file chooser (used by slikui::show_file_dialog). Define
+// SLIKUI_NO_NATIVE_FILE_DIALOGS to keep slikui's own FileBrowser instead.
 //
 // Coordinates: SDL3 reports mouse positions in window coordinates (points),
 // the logical space Context lays out in; FrameResize carries framebuffer
@@ -48,6 +56,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <atomic>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -154,6 +163,11 @@ inline SDL_WindowID event_window(const SDL_Event& e) {
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP: return e.key.windowID;
     case SDL_EVENT_TEXT_INPUT: return e.text.windowID;
+    case SDL_EVENT_DROP_BEGIN:
+    case SDL_EVENT_DROP_FILE:
+    case SDL_EVENT_DROP_TEXT:
+    case SDL_EVENT_DROP_COMPLETE:
+    case SDL_EVENT_DROP_POSITION: return e.drop.windowID;
     default:
         if (e.type >= SDL_EVENT_WINDOW_FIRST && e.type <= SDL_EVENT_WINDOW_LAST)
             return e.window.windowID;
@@ -223,10 +237,158 @@ inline bool translate(const SDL_Event& e, std::vector<Event>& out) {
     return true;
 }
 
+// --- file drops -------------------------------------------------------------------------
+
+// Turns SDL's drop events into FileDropEvents: DROP_POSITION -> Over (repeats
+// at the same point are skipped), DROP_FILE paths are collected, and
+// DROP_COMPLETE -> one Drop with them, or End when none came (the drag left
+// the window, or only text was dropped). Positions are window coordinates,
+// like mouse events.
+class DropCollector {
+public:
+    // Feeds one event. Returns true when it was a file drag event (consumed);
+    // false for anything else, DROP_TEXT included.
+    bool process(const SDL_Event& e, std::vector<FileDropEvent>& out) {
+        switch (e.type) {
+        case SDL_EVENT_DROP_BEGIN:
+            files_.clear();
+            have_pos_ = false;
+            return true;
+        case SDL_EVENT_DROP_POSITION: {
+            Vec2 p{e.drop.x, e.drop.y};
+            if (!have_pos_ || p.x != pos_.x || p.y != pos_.y) {
+                FileDropEvent d;
+                d.kind = FileDropEvent::Kind::Over;
+                d.pos = p;
+                out.push_back(std::move(d));
+            }
+            pos_ = p;
+            have_pos_ = true;
+            return true;
+        }
+        case SDL_EVENT_DROP_FILE:
+            if (e.drop.data) files_.emplace_back(e.drop.data);
+            pos_ = {e.drop.x, e.drop.y};
+            have_pos_ = true;
+            return true;
+        case SDL_EVENT_DROP_COMPLETE: {
+            FileDropEvent d;
+            d.kind = files_.empty() ? FileDropEvent::Kind::End : FileDropEvent::Kind::Drop;
+            d.pos = pos_;
+            d.paths.swap(files_);
+            out.push_back(std::move(d));
+            have_pos_ = false;
+            return true;
+        }
+        default:
+            return false;
+        }
+    }
+
+private:
+    std::vector<std::string> files_;
+    Vec2 pos_ = Vec2::zero();
+    bool have_pos_ = false;
+};
+
+// --- native file chooser -------------------------------------------------------------
+
+// SDL's filter list for `o`: one {name, "png;jpg"} per FileFilter (see
+// filter_extensions; "*" is every file). The entries point into `names`
+// and `patterns`, which must outlive them.
+struct DialogFilters {
+    std::vector<std::string> names, patterns;
+    std::vector<SDL_DialogFileFilter> list;
+};
+inline void build_dialog_filters(const FileDialogOptions& o, DialogFilters& out) {
+    out.names.clear();
+    out.patterns.clear();
+    out.list.clear();
+    for (const auto& f : o.filters) {
+        std::string joined;
+        for (const auto& e : filter_extensions(f)) joined += (joined.empty() ? "" : ";") + e;
+        out.names.push_back(f.name.empty() ? joined : f.name);
+        out.patterns.push_back(std::move(joined));
+    }
+    for (size_t i = 0; i < out.names.size(); ++i) // after: no reallocation now
+        out.list.push_back({out.names[i].c_str(), out.patterns[i].c_str()});
+}
+
+// A FileDialogHost on SDL's native chooser (SDL_ShowFileDialogWithProperties:
+// the platform dialog, or the xdg portal / zenity on Linux), modal to
+// `parent` when given. SDL answers through a callback, possibly on another
+// thread; slikui hands the result to the app during tick. When SDL fails
+// while starting the chooser (nothing to show it with), the host declines
+// and slikui opens its FileBrowser instead. Call from the main thread.
+inline FileDialogHost file_dialog_host(SDL_Window* parent = nullptr) {
+    return [parent](const FileDialogOptions& o, FileDialogDone done) -> bool {
+        // Lives until both the call and SDL's callback are finished with it
+        // (SDL reads the filters until the callback).
+        struct Request {
+            FileDialogDone done;
+            DialogFilters filters;
+            SDL_PropertiesID props = 0;
+            std::atomic<int> refs{2};
+            std::atomic<bool> in_call{true}, failed_in_call{false};
+            void release() {
+                if (--refs > 0) return;
+                SDL_DestroyProperties(props);
+                delete this;
+            }
+            static void SDLCALL answer(void* ud, const char* const* files, int /*filter*/) {
+                auto* rq = static_cast<Request*>(ud);
+                if (!files) {
+                    // SDL could not show a chooser. While starting: decline
+                    // (the FileBrowser opens). Later: a cancel.
+                    if (rq->in_call) rq->failed_in_call = true;
+                    else rq->done({});
+                } else {
+                    std::vector<std::string> paths;
+                    for (; *files; ++files) paths.emplace_back(*files);
+                    rq->done(std::move(paths)); // empty: cancelled
+                }
+                rq->release();
+            }
+        };
+        auto* rq = new Request;
+        rq->done = std::move(done);
+        build_dialog_filters(o, rq->filters);
+        std::string location = o.start_dir;
+        if (o.mode == FileDialogMode::Save && !o.default_name.empty())
+            location = location.empty() ? o.default_name
+                                        : location + "/" + o.default_name;
+
+        SDL_PropertiesID props = rq->props = SDL_CreateProperties();
+        if (!rq->filters.list.empty()) {
+            SDL_SetPointerProperty(props, SDL_PROP_FILE_DIALOG_FILTERS_POINTER,
+                                   rq->filters.list.data());
+            SDL_SetNumberProperty(props, SDL_PROP_FILE_DIALOG_NFILTERS_NUMBER,
+                                  Sint64(rq->filters.list.size()));
+        }
+        if (parent) SDL_SetPointerProperty(props, SDL_PROP_FILE_DIALOG_WINDOW_POINTER, parent);
+        if (!location.empty())
+            SDL_SetStringProperty(props, SDL_PROP_FILE_DIALOG_LOCATION_STRING, location.c_str());
+        if (!o.title.empty())
+            SDL_SetStringProperty(props, SDL_PROP_FILE_DIALOG_TITLE_STRING, o.title.c_str());
+        SDL_SetBooleanProperty(props, SDL_PROP_FILE_DIALOG_MANY_BOOLEAN,
+                               o.multiple && o.mode == FileDialogMode::Open);
+        SDL_FileDialogType type = o.mode == FileDialogMode::Save     ? SDL_FILEDIALOG_SAVEFILE
+                                  : o.mode == FileDialogMode::Folder ? SDL_FILEDIALOG_OPENFOLDER
+                                                                     : SDL_FILEDIALOG_OPENFILE;
+        SDL_ShowFileDialogWithProperties(type, &Request::answer, rq, props);
+        rq->in_call = false;
+        bool accepted = !rq->failed_in_call;
+        // Declined: `done` is never called (slikui ignores it anyway).
+        rq->release();
+        return accepted;
+    };
+}
+
 // --- host services ------------------------------------------------------------------
 
-// System clipboard + cursor shapes. SDL's clipboard and cursor are global,
-// so no window is needed. Call once per Context.
+// System clipboard + cursor shapes, plus SDL's native file chooser (no
+// parent window: see the overload). SDL's clipboard and cursor are global.
+// Call once per Context.
 inline void attach_services(Context& ctx) {
     ctx.set_clipboard_source([] {
         char* s = SDL_GetClipboardText(); // never null; "" when empty
@@ -259,6 +421,17 @@ inline void attach_services(Context& ctx) {
         }
         SDL_SetCursor(slot == 0 ? SDL_GetDefaultCursor() : cursors.get(shape, slot));
     });
+#ifndef SLIKUI_NO_NATIVE_FILE_DIALOGS
+    ctx.set_file_dialog_host(file_dialog_host());
+#endif
+}
+
+// As above, with file choosers modal to `window`.
+inline void attach_services(Context& ctx, SDL_Window* window) {
+    attach_services(ctx);
+#ifndef SLIKUI_NO_NATIVE_FILE_DIALOGS
+    ctx.set_file_dialog_host(file_dialog_host(window));
+#endif
 }
 
 // --- SdlInput: one window's events ------------------------------------------------------
@@ -283,18 +456,24 @@ public:
     bool process(const SDL_Event& e) {
         SDL_WindowID w = event_window(e);
         if (w != 0 && w != id_) return false;
+        if (drops_in_.process(e, drops_)) return true;
         return translate(e, events_);
     }
 
-    // Hand every queued event to `ctx`.
+    // Hand every queued event to `ctx`, then the queued file drops.
     void dispatch(Context& ctx) {
         std::vector<Event> batch;
+        std::vector<FileDropEvent> drops;
         batch.swap(events_); // a handler may pump events re-entrantly
+        drops.swap(drops_);
         for (const auto& e : batch) ctx.handle(e);
+        for (const auto& d : drops) ctx.handle(d);
     }
 
     // Queued events, for hosts that route them themselves. Clear it after.
     std::vector<Event>& events() { return events_; }
+    // Queued file drops (ctx.handle(drop) each), likewise. Clear it after.
+    std::vector<FileDropEvent>& drops() { return drops_; }
 
     SDL_Window* window() const { return window_; }
     SDL_WindowID window_id() const { return id_; }
@@ -306,6 +485,8 @@ private:
     SDL_Window* window_;
     SDL_WindowID id_;
     std::vector<Event> events_;
+    DropCollector drops_in_;
+    std::vector<FileDropEvent> drops_;
 };
 
 } // namespace slikui::sdl

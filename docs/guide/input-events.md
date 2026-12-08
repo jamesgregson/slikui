@@ -185,6 +185,56 @@ punctuation, and the numeric keypad (`Kp0`-`Kp9`, `KpDecimal`, `KpDivide`,
 the system clipboard; without a host the Ctrl/Cmd+A/C/X/V shortcuts are
 silent no-ops.
 
+## Files dropped from the desktop
+
+Files dragged from Explorer, Finder or a Linux file manager onto the window
+go to the nearest widget under the drop point that takes them. Give a
+widget a handler with `on_drop_files(fn, patterns)`. `patterns` are globs
+on the file name (`"*.png"`; `*`, `?`, case-insensitive) and empty means
+every path, folders included. The handler gets only the paths its patterns
+match; when none match, the drop moves on to the next widget outward that
+takes drops, and finally to `ctx.on_files_dropped(fn)`, which also gets the
+drop position. Disabled widgets take nothing.
+
+=== "C++"
+
+    ```cpp
+    canvas.on_drop_files([&](std::vector<std::string> paths) {
+        for (auto& p : paths) open_image(p);
+    }, {"*.png", "*.jpg"});
+    ctx.on_files_dropped([&](std::vector<std::string> paths, slikui::Vec2) {
+        status.set_text("can't open " + std::to_string(paths.size()) + " file(s) here");
+    });
+    ```
+
+=== "Python"
+
+    ```python
+    canvas.on_drop_files(lambda paths: [open_image(p) for p in paths],
+                         ["*.png", "*.jpg"])
+    ui.ctx.on_files_dropped(
+        lambda paths, pos: status.set_text(f"can't open {len(paths)} file(s) here"))
+    ```
+
+A drop closes open popups unless it lands on one. While a modal dialog is
+open, only drops on the dialog (or a popup above it) count; while a native
+file chooser is open, none do.
+
+While files are being dragged over the window, `ctx.file_drag_target()` is
+the widget that would take them, and it gets an accent outline. Only SDL3
+reports the drag; with GLFW the files simply arrive on the drop. File names
+are not known until the drop, so every widget with a handler counts while
+dragging, whatever its patterns. Turn the outline off with
+`ctx.set_drop_highlight(false)`; a widget that draws its own (like
+[`DropZone`](../reference/widgets-shells.md#dropzone)) overrides
+`paints_drop_highlight()` to return true.
+
+The window backends report drops for you (`GlfwInput`, `SdlInput` and the
+window classes built on them). A host of your own calls
+`ctx.drop_files(pos, paths)`, and, if it can, `ctx.drag_files_over(pos)` and
+`ctx.drag_files_end()`; see
+[File drops](backends.md#file-drops).
+
 ## Tooltips
 
 Any widget carries a tooltip with `set_tooltip("...")`. It appears after a

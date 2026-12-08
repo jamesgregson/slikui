@@ -251,6 +251,7 @@ struct UI {
 
     ImageView* image_view = nullptr;
     CompareView* compare = nullptr;
+    DropZone* dropzone = nullptr;
 
     LevelMeter* meter = nullptr;
     std::vector<Button*> meter_set_buttons;
@@ -661,6 +662,22 @@ static void build_ui(Context& ctx, UI& ui) {
         ui.compare->set_pixels_b(w, h, pb.data());
         ui.compare->set_fraction(0.5f);
     }
+    // Files from the desktop: the zone takes any files (or a click opens
+    // the chooser); drops elsewhere reach the app-wide handler.
+    auto names = [](const std::vector<std::string>& paths) {
+        std::string out;
+        for (const auto& p : paths)
+            out += (out.empty() ? "" : ", ") + std::string(path_file_name(p));
+        return out;
+    };
+    ui.dropzone = &p5.add<DropZone>("Drop files here");
+    ui.dropzone->set_multiple(true).on_files([&demo, names](std::vector<std::string> paths) {
+        demo.say("dropzone -> " + std::to_string(paths.size()) + " file(s): " + names(paths),
+                 LogView::Level::Success);
+    });
+    ctx.on_files_dropped([&demo, names](std::vector<std::string> paths, Vec2) {
+        demo.say("dropped outside the zone: " + names(paths));
+    });
     ui.pages.push_back(&p5);
 
     // --- page 6: Custom ---------------------------------------------------
@@ -715,7 +732,7 @@ static void build_ui(Context& ctx, UI& ui) {
 
     // ----- shared actions -------------------------------------------------
     ui.open_about = [&ctx, &demo] {
-        auto box = std::make_unique<MessageBox>(
+        auto box = std::make_unique<slikui::MessageBox>( // qualified: <windows.h> macro
             "About", "slikui showcase - every widget, live.\n"
                      "C++ build; python/examples/showcase.py is the twin.");
         box->add_button("Nice", [] {});
@@ -723,14 +740,16 @@ static void build_ui(Context& ctx, UI& ui) {
         demo.say("dialog 'About' opened");
     };
     ui.open_file_dialog = [&ui, &ctx, &demo] {
-        auto browser = std::make_unique<FileBrowser>(FileBrowser::Mode::Open);
-        FileBrowser& fb = *browser; // capture BEFORE releasing ownership
-        ui.file_dialog = &fb;       // valid until closed (smoke clicks its X)
-        fb.on_pick([&demo](std::string path) {
-            demo.say("file -> " + path, LogView::Level::Success);
-        });
-        fb.on_close([&demo] { demo.say("dialog 'Open' closed"); });
-        ctx.open_dialog(std::move(browser));
+        // The system chooser when win.attach installed one; slikui's
+        // FileBrowser otherwise. Smoke mode has no host, so the browser
+        // opens here and is returned - valid until closed (smoke clicks
+        // its X).
+        ui.file_dialog = show_file_dialog(
+            ctx, {.mode = FileDialogMode::Open, .multiple = true},
+            [&demo](std::vector<std::string> paths) {
+                for (const auto& p : paths) demo.say("file -> " + p, LogView::Level::Success);
+                demo.say("dialog 'Open' closed");
+            });
         demo.say("dialog 'Open' opened (navigate, pick a file)");
     };
     ui.save = [&demo] {
@@ -878,6 +897,11 @@ static int run_smoke(const char* ppm_path) {
     ui.compare->set_fraction(0.35f);
     ui.demo.say("compare -> 0.35");
     frame(0.016);
+    // Files "dropped" by the host: on the zone, then elsewhere.
+    ctx.drag_files_over(center(*ui.dropzone));
+    ctx.drop_files(center(*ui.dropzone), {"/demo/photo.png", "/demo/notes.txt"});
+    ctx.drop_files(center(*ui.image_view), {"/demo/song.ogg"});
+    frame(0.016);
 
     // --- Custom page: real meter scrub at 60%, then the 100% set button ---
     select_tab(5);
@@ -921,6 +945,7 @@ int main(int argc, char** argv) {
     if (!sink.init()) return 1;
 
     Context ctx(sink);
+    win.attach(ctx); // clipboard, cursor shapes, the system file chooser
     ctx.load_font_file(find_system_font());
 
     UI ui;

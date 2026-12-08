@@ -5,8 +5,10 @@
 // exactly as GLFW would. Hidden window; prints SKIP and passes without a
 // display.
 #include "slikui/backends/glfw/glfw_input.hpp"
+#include "slikui/backends/software/software.hpp"
 
 #include <cstdio>
+#include <string>
 #include <vector>
 
 using namespace slikui;
@@ -24,7 +26,7 @@ int failures = 0;
 
 struct HostLog {
     std::vector<int> buttons;   // raw GLFW buttons the host callback saw
-    int keys = 0, chars = 0, scrolls = 0, moves = 0;
+    int keys = 0, chars = 0, scrolls = 0, moves = 0, drops = 0;
 } host;
 
 void host_button(GLFWwindow*, int b, int, int) { host.buttons.push_back(b); }
@@ -32,6 +34,7 @@ void host_key(GLFWwindow*, int, int, int, int) { ++host.keys; }
 void host_char(GLFWwindow*, unsigned) { ++host.chars; }
 void host_scroll(GLFWwindow*, double, double) { ++host.scrolls; }
 void host_cursor(GLFWwindow*, double, double) { ++host.moves; }
+void host_drop(GLFWwindow*, int, const char**) { ++host.drops; }
 
 template <class Fn, class Setter>
 Fn current(GLFWwindow* w, Setter set) {
@@ -85,12 +88,24 @@ int main() {
         return failures ? 1 : 0;
     }
 
+    // attach_services installs the system file chooser for show_file_dialog
+    // (not opened here: it would wait for a user).
+    {
+        software::Target target(64, 64);
+        software::Sink sink(target);
+        Context ctx(sink);
+        EXPECT(!ctx.file_dialog_host());
+        glfw::attach_services(ctx, w);
+        EXPECT(bool(ctx.file_dialog_host()) == native::has_file_dialog_host());
+    }
+
     // The host installs its own callbacks first; GlfwInput must chain them.
     glfwSetMouseButtonCallback(w, host_button);
     glfwSetKeyCallback(w, host_key);
     glfwSetCharCallback(w, host_char);
     glfwSetScrollCallback(w, host_scroll);
     glfwSetCursorPosCallback(w, host_cursor);
+    glfwSetDropCallback(w, host_drop);
     void* user = &host;
     glfwSetWindowUserPointer(w, user);
 
@@ -131,12 +146,51 @@ int main() {
             EXPECT(ev[6].codepoint == 'x');
             EXPECT(ev[7].type == Event::Type::Scroll && ev[7].scroll.y == -2);
         }
+
+        // Dropped files: chained to the host's callback, queued as one drop
+        // at the cursor, delivered by dispatch after the events.
+        auto drop = current<GLFWdropfun>(w, glfwSetDropCallback);
+        EXPECT(drop != host_drop);
+        const char* paths[] = {"/tmp/a.png", "/tmp/b.txt"};
+        drop(w, 2, paths);
+        EXPECT(host.drops == 1);
+        double cx = 0, cy = 0;
+        glfwGetCursorPos(w, &cx, &cy);
+        auto& dr = input.drops();
+        EXPECT(dr.size() == 1);
+        if (dr.size() == 1) {
+            EXPECT(dr[0].kind == FileDropEvent::Kind::Drop);
+            EXPECT((dr[0].paths == std::vector<std::string>{"/tmp/a.png", "/tmp/b.txt"}));
+            EXPECT(dr[0].pos.x == float(cx) && dr[0].pos.y == float(cy));
+        }
+
+        software::Target target(64, 64);
+        software::Sink sink(target);
+        Context ctx(sink);
+        ctx.set_frame_size({64, 64});
+        std::vector<std::string> got;
+        Vec2 got_at{-1, -1};
+        ctx.on_files_dropped([&](std::vector<std::string> p, Vec2 at) {
+            got = std::move(p);
+            got_at = at;
+        });
+        input.dispatch(ctx);
+        EXPECT(input.events().empty() && input.drops().empty());
+        EXPECT(got.size() == 2 && got_at.x == float(cx));
     }
 
     // Destroying GlfwInput restored the host's callbacks.
     EXPECT(current<GLFWmousebuttonfun>(w, glfwSetMouseButtonCallback) == host_button);
     EXPECT(current<GLFWkeyfun>(w, glfwSetKeyCallback) == host_key);
     EXPECT(current<GLFWcursorposfun>(w, glfwSetCursorPosCallback) == host_cursor);
+    EXPECT(current<GLFWdropfun>(w, glfwSetDropCallback) == host_drop);
+
+    // The builder on its own.
+    {
+        const char* one[] = {"/x/y.z", nullptr};
+        FileDropEvent d = glfw::drop_event(w, 2, one); // null entries skipped
+        EXPECT(d.kind == FileDropEvent::Kind::Drop && d.paths.size() == 1);
+    }
 
     glfwDestroyWindow(w);
     glfwTerminate();

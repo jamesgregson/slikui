@@ -7,6 +7,8 @@ add_executable(slikui_tests
   test_menus.cpp
   test_data.cpp
   test_shells.cpp
+  test_file_dialog.cpp
+  test_file_drop.cpp
   test_theme.cpp
   test_font.cpp
   test_text.cpp

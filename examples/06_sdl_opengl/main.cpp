@@ -39,7 +39,7 @@ int main() {
     slikui::opengl::OpenglSink sink;
     if (!sink.init()) return 1;
     slikui::Context ctx(sink);
-    win.attach(ctx); // clipboard + cursor shapes
+    win.attach(ctx); // clipboard, cursor shapes, native file chooser
     if (!ctx.load_font_file(slikui::find_system_font()))
         ctx.load_font_memory(slikui::text::default_font_data(), slikui::text::default_font_size());
 
@@ -66,6 +66,28 @@ int main() {
         brightness = 0.25f;
         slider.set_value(brightness, false);
     });
+    // SDL's native chooser (attach installed it); several files allowed.
+    auto& picked = panel.add<slikui::Label>("no files chosen");
+    panel.add<slikui::Button>("Open...").on_click([&] {
+        slikui::show_file_dialog(ctx,
+            {.mode = slikui::FileDialogMode::Open,
+             .filters = {{"Images", {"*.png", "*.jpg"}}, {"All files", {"*"}}},
+             .multiple = true},
+            [&picked](std::vector<std::string> paths) {
+                picked.set_text(paths.empty() ? "cancelled"
+                                : paths.size() == 1 ? paths[0]
+                                : std::to_string(paths.size()) + " files chosen");
+            });
+    });
+    // Or drag files in from the desktop: SDL reports the drag, so the zone
+    // lights up before the drop. A click on it opens the chooser too.
+    panel.add<slikui::DropZone>("Drop images here")
+        .set_patterns({"*.png", "*.jpg"})
+        .set_multiple(true)
+        .on_files([&picked](std::vector<std::string> paths) {
+            picked.set_text(paths.size() == 1 ? paths[0]
+                                              : std::to_string(paths.size()) + " files dropped");
+        });
 
     auto last = std::chrono::steady_clock::now();
     double now = 0;
@@ -96,6 +118,9 @@ int main() {
             }
         }
         win.input().events().clear();
+        // File drags and drops (always the UI's).
+        for (const slikui::FileDropEvent& d : win.input().drops()) ctx.handle(d);
+        win.input().drops().clear();
 
         float scale = win.ui_scale();
         sink.set_scale(scale);

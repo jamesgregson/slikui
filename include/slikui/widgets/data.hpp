@@ -818,11 +818,12 @@ private:
     void refresh_metrics() const {
         if (metrics_valid_ || !ctx) return;
         const Theme& t = ctx->theme();
-        float base = t.s(t.base_font_px), small = t.s(t.small_font_px);
+        // Not `small`: <rpcndr.h> (pulled in with <windows.h>) defines it.
+        float base = t.s(t.base_font_px), small_px = t.s(t.small_font_px);
         head_lays_.clear();
         grid_w_ = 0;
         for (const auto& col : cols_) {
-            head_lays_.push_back(ctx->font().layout(col.title, small));
+            head_lays_.push_back(ctx->font().layout(col.title, small_px));
             grid_w_ += col.width > 0 ? col.width : 90.f;
         }
         cell_lays_.assign(rows_.size(), {});

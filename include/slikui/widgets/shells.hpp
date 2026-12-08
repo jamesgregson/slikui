@@ -147,7 +147,14 @@ private:
 
 // ---------------------------------------------------------------------------
 // MessageBox - a Dialog with a message and an action-button row.
+//
+// <windows.h> defines MessageBox as a macro (MessageBoxA / MessageBoxW). The
+// class is declared with that macro switched off, and on Windows the A / W
+// names are aliases of it, so slikui::MessageBox works whether <windows.h>
+// came before slikui, after it, or not at all.
 // ---------------------------------------------------------------------------
+#pragma push_macro("MessageBox")
+#undef MessageBox
 class MessageBox : public Dialog {
 public:
     MessageBox(std::string title, std::string message, std::string widget_id = {})
@@ -173,6 +180,11 @@ public:
 private:
     Row* buttons_ = nullptr;
 };
+#ifdef _WIN32
+using MessageBoxA = MessageBox; // what slikui::MessageBox reads as under
+using MessageBoxW = MessageBox; // <windows.h>'s macro
+#endif
+#pragma pop_macro("MessageBox")
 
 // ---------------------------------------------------------------------------
 // GroupBox - titled panel section.
@@ -487,10 +499,15 @@ private:
 // Mode::Folder picks a directory instead: only folders are listed, there is
 // no name field, and Choose picks the selected folder (or, with none
 // selected, the one being shown).
+// set_multiple(true) lets Open pick several files (Ctrl/Cmd- and
+// Shift-click); the name field then lists them quoted: "a.png" "b.png".
+//
+// Apps usually reach this through show_file_dialog, which prefers the
+// host's native chooser and falls back to a FileBrowser.
 // ---------------------------------------------------------------------------
 class FileBrowser : public Dialog {
 public:
-    enum class Mode : std::uint8_t { Open, Save, Folder };
+    using Mode = FileDialogMode;
 
     FileBrowser(Mode mode, std::string title = {}, std::string widget_id = {})
         : Dialog(title.empty() ? default_title(mode) : std::move(title),
@@ -502,6 +519,7 @@ public:
         pane_ = &content().add<ListPane>();
         list_ = &pane_->add<ListView>();
         list_->on_select([this](size_t i) { entry_selected(long(i)); });
+        list_->on_selection_change([this](const std::vector<size_t>&) { selection_changed(); });
         list_->on_activate([this](size_t i) { entry_activated(long(i)); });
         name_ = &content().add<TextField>();
         name_->set_placeholder("file name");
@@ -541,6 +559,27 @@ public:
         return *this;
     }
     bool show_hidden() const { return show_hidden_; }
+    // Open mode only: pick several files at once (see selections()).
+    FileBrowser& set_multiple(bool on) {
+        multiple_ = on && mode_ == Mode::Open;
+        list_->set_multi_select(multiple_);
+        return *this;
+    }
+    bool multiple() const { return multiple_; }
+    // Every chosen path: the files named in the name field (several, quoted,
+    // with set_multiple), or the one selection(). Empty when nothing is
+    // chosen; Folder mode: always the one folder.
+    std::vector<std::string> selections() const {
+        std::vector<std::string> out;
+        if (mode_ == Mode::Folder) {
+            out.push_back(selection());
+            return out;
+        }
+        sync_from_list();
+        for (const std::string& n : field_names())
+            out.push_back((path_ / n).lexically_normal().string());
+        return out;
+    }
     // The selected file (path + name field); empty when nothing is chosen.
     // A file selected via list().set_selected() counts as chosen.
     // Folder mode: the selected folder, or the folder being shown when none
@@ -554,13 +593,18 @@ public:
             }
             return path_.string();
         }
-        sync_from_list();
-        if (name_->text().empty()) return {};
-        return (path_ / name_->text()).lexically_normal().string();
+        std::vector<std::string> all = selections();
+        return all.empty() ? std::string{} : all.front();
     }
     Mode mode() const { return mode_; }
+    // The pick, once per commit. With set_multiple, on_pick gets the first
+    // path and on_pick_many all of them (both fire when both are set).
     FileBrowser& on_pick(std::function<void(std::string)> f) {
         on_pick_ = std::move(f);
+        return *this;
+    }
+    FileBrowser& on_pick_many(std::function<void(std::vector<std::string>)> f) {
+        on_pick_many_ = std::move(f);
         return *this;
     }
     ListView& list() { return *list_; }
@@ -571,20 +615,14 @@ public:
     // nothing is chosen; a selected directory is entered instead.
     // Folder mode always picks (see selection()).
     bool commit() {
-        if (mode_ == Mode::Folder) {
-            std::string sel = selection();
-            if (on_pick_) on_pick_(sel);
-            request_close();
-            return true;
-        }
-        sync_from_list();
-        if (name_->text().empty()) {
+        std::vector<std::string> picks = selections();
+        if (picks.empty()) {
             long i = list_->selected();
             if (i >= 0 && size_t(i) < entries_.size() && is_dir_[size_t(i)]) enter(size_t(i));
             return false;
         }
-        std::string sel = selection();
-        if (on_pick_) on_pick_(sel);
+        if (on_pick_many_) on_pick_many_(picks);
+        if (on_pick_) on_pick_(picks.front());
         request_close();
         return true;
     }
@@ -634,32 +672,10 @@ private:
         return m == Mode::Open ? "Open" : m == Mode::Save ? "Save As" : "Choose Folder";
     }
 
-    static bool glob_match(std::string_view pat, std::string_view name) {
-        auto lower = [](char ch) {
-            return (ch >= 'A' && ch <= 'Z') ? char(ch - 'A' + 'a') : ch;
-        };
-        size_t p = 0, n = 0, star = std::string_view::npos, mark = 0;
-        while (n < name.size()) {
-            if (p < pat.size() && (pat[p] == '?' || lower(pat[p]) == lower(name[n]))) {
-                ++p;
-                ++n;
-            } else if (p < pat.size() && pat[p] == '*') {
-                star = p++;
-                mark = n;
-            } else if (star != std::string_view::npos) {
-                p = star + 1;
-                n = ++mark;
-            } else {
-                return false;
-            }
-        }
-        while (p < pat.size() && pat[p] == '*') ++p;
-        return p == pat.size();
-    }
     bool passes_filter(const std::string& name) const {
         if (filters_.empty()) return true;
         for (const auto& f : filters_)
-            if (glob_match(f, name)) return true;
+            if (slikui::glob_match(f, name)) return true;
         return false;
     }
 
@@ -692,6 +708,8 @@ private:
         }
         list_->set_items(entries_).set_selected(-1);
         synced_sel_ = -1;
+        synced_rows_.clear();
+        field_from_list_ = false;
         pane_->scroll_to_top();
         path_label_->set_text(path_.string());
     }
@@ -700,8 +718,50 @@ private:
     void entry_selected(long i) {
         synced_sel_ = i;
         if (mode_ == Mode::Folder) return; // no name field
+        if (multiple_) return;             // see selection_changed
         if (i < 0 || size_t(i) >= entries_.size() || is_dir_[size_t(i)]) return;
         name_->set_text(entries_[size_t(i)]);
+    }
+    // Multi-select: the selected files fill the name field (quoted when
+    // more than one); a selection of only folders leaves it alone.
+    void selection_changed() const {
+        if (!multiple_) return;
+        std::vector<size_t> rows = list_->selection();
+        synced_rows_ = rows;
+        std::vector<std::string> names;
+        for (size_t r : rows)
+            if (r < entries_.size() && !is_dir_[r]) names.push_back(entries_[r]);
+        if (names.empty()) {
+            // Deselected down to no files: drop the names the list put
+            // there (a typed name stays, as in single-select).
+            if (field_from_list_) name_->set_text("");
+            field_from_list_ = false;
+            return;
+        }
+        std::string text;
+        if (names.size() == 1) text = names.front();
+        else
+            for (const auto& n : names) text += (text.empty() ? "\"" : " \"") + n + "\"";
+        name_->set_text(text);
+        field_from_list_ = true;
+    }
+    // File names in the name field: one name, or (multi-select) several
+    // quoted ones. Unquoted text is a single name.
+    std::vector<std::string> field_names() const {
+        const std::string& t = name_->text();
+        std::vector<std::string> out;
+        if (multiple_ && t.find('"') != std::string::npos) {
+            size_t p = 0;
+            while ((p = t.find('"', p)) != std::string::npos) {
+                size_t q = t.find('"', p + 1);
+                if (q == std::string::npos) break;
+                if (q > p + 1) out.push_back(t.substr(p + 1, q - p - 1));
+                p = q + 1;
+            }
+        } else if (!t.empty()) {
+            out.push_back(t);
+        }
+        return out;
     }
     // Double-click: enter a directory, pick a file.
     void entry_activated(long i) {
@@ -709,7 +769,7 @@ private:
         if (is_dir_[size_t(i)]) {
             enter(size_t(i));
         } else {
-            entry_selected(i);
+            name_->set_text(entries_[size_t(i)]); // the file double-clicked
             commit();
         }
     }
@@ -723,6 +783,11 @@ private:
     // directly (set_selected does not fire on_select).
     void sync_from_list() const {
         if (mode_ == Mode::Folder) return;
+        if (multiple_) {
+            if (list_->selection() != synced_rows_)
+                selection_changed();
+            return;
+        }
         long i = list_->selected();
         if (i == synced_sel_) return;
         synced_sel_ = i;
@@ -741,9 +806,64 @@ private:
     std::vector<bool> is_dir_;
     std::vector<std::string> filters_;
     bool show_hidden_ = false;
+    bool multiple_ = false;
     mutable long synced_sel_ = -1;
+    mutable std::vector<size_t> synced_rows_; // multi-select: rows last shown
+    mutable bool field_from_list_ = false;    // multi-select: field holds list names
     std::function<void(std::string)> on_pick_;
+    std::function<void(std::vector<std::string>)> on_pick_many_;
 };
+
+// ---------------------------------------------------------------------------
+// show_file_dialog - ask the user for files or a folder (the options and
+// result are in core/file_dialog.hpp).
+//
+// With a host chooser installed (Context::set_file_dialog_host - the SDL3
+// and GLFW backends' attach_services do this), the request runs at the
+// start of the next tick, outside event handling, since a native chooser
+// may block until it closes. Without one, or when the host declines (say,
+// no chooser program on Linux), a modal FileBrowser opens with the same
+// options: at once without a host, at that tick otherwise.
+//
+// `done` runs once, on the UI thread: with the chosen paths, or with none
+// when the user cancels. (Tearing the Context down with a chooser open
+// drops it uncalled.) Returns the FileBrowser when one opened at once - a
+// handle for tests and scripted UIs - else nullptr.
+// ---------------------------------------------------------------------------
+inline FileBrowser& open_file_browser(Context& ctx, const FileDialogOptions& o,
+                                      FileDialogDone done) {
+    auto fb = std::make_unique<FileBrowser>(o.mode, o.title);
+    fb->set_modal(true);
+    if (!o.start_dir.empty()) fb->set_path(o.start_dir);
+    std::vector<std::string> globs;
+    for (const auto& f : o.filters) globs.insert(globs.end(), f.patterns.begin(), f.patterns.end());
+    if (!globs.empty()) fb->set_filters(std::move(globs));
+    fb->set_multiple(o.multiple);
+    if (o.mode == FileDialogMode::Save && !o.default_name.empty())
+        fb->name_field().set_text(o.default_name);
+    // A pick closes the browser too: whichever comes first answers.
+    auto pending = std::make_shared<FileDialogDone>(std::move(done));
+    auto answer = [pending](std::vector<std::string> paths) {
+        if (!*pending) return;
+        FileDialogDone d = std::move(*pending);
+        *pending = nullptr;
+        d(std::move(paths));
+    };
+    fb->on_pick_many(answer);
+    fb->on_close([answer] { answer({}); });
+    FileBrowser& ref = *fb;
+    ctx.open_dialog(std::move(fb));
+    return ref;
+}
+
+inline FileBrowser* show_file_dialog(Context& ctx, FileDialogOptions o, FileDialogDone done) {
+    if (!done) done = [](std::vector<std::string>) {};
+    if (!ctx.file_dialog_host()) return &open_file_browser(ctx, o, std::move(done));
+    ctx.post([&ctx, o = std::move(o), done = std::move(done)]() mutable {
+        if (!ctx.start_host_file_dialog(o, done)) open_file_browser(ctx, o, std::move(done));
+    });
+    return nullptr;
+}
 
 // ---------------------------------------------------------------------------
 // Toast - transient corner notice. Pushed owned via Context::push_toast:
@@ -1064,6 +1184,241 @@ private:
     std::uint32_t tex_a_ = 0, tex_b_ = 0;
     float fraction_ = .5f;
     bool dragging_ = false;
+};
+
+// ---------------------------------------------------------------------------
+// DropZone - a dashed box to drop files on, or click to choose them.
+//
+//   panel.add<DropZone>("Drop images here")
+//       .set_patterns({"*.png", "*.jpg"})  // filters drops and the chooser
+//       .set_multiple(true)
+//       .on_files([](std::vector<std::string> paths) { load(paths); });
+//
+// A click, or Enter / Space while focused, opens show_file_dialog (the
+// system chooser when the host has one, else a FileBrowser); files dropped
+// on it arrive the same way. Either path calls on_files with at least one
+// path - a cancelled chooser or a drop nothing matched calls nothing.
+// Without set_multiple only the first file is kept. In Folder mode drops
+// keep only folders (patterns are not used). While files are dragged over
+// it (hosts that report the drag: SDL3) it lights up in the accent color.
+//
+// It takes drops through Widget::on_drop_files: calling on_drop_files on it
+// yourself replaces that.
+// ---------------------------------------------------------------------------
+class DropZone : public Widget {
+public:
+    explicit DropZone(std::string title = "Drop files here", std::string widget_id = {})
+        : Widget(std::move(widget_id)), title_(std::move(title)) {
+        set_cursor(Cursor::Hand);
+        install_drop();
+    }
+
+    DropZone& set_title(std::string t) { title_ = std::move(t); return *this; }
+    const std::string& title() const { return title_; }
+    // The second line ("or click to browse"); "" hides it.
+    DropZone& set_hint(std::string h) { hint_ = std::move(h); return *this; }
+    const std::string& hint() const { return hint_; }
+    // Globs on the file name ("*.png"): which dropped files count, and the
+    // chooser's filter. Empty (the default): every file.
+    DropZone& set_patterns(std::vector<std::string> p) {
+        patterns_ = std::move(p);
+        install_drop();
+        return *this;
+    }
+    const std::vector<std::string>& patterns() const { return patterns_; }
+    // Several files per drop or pick (default: one).
+    DropZone& set_multiple(bool on) { multiple_ = on; return *this; }
+    bool multiple() const { return multiple_; }
+    // Open (files, the default) or Folder; Save counts as Open.
+    DropZone& set_mode(FileDialogMode m) {
+        mode_ = m == FileDialogMode::Folder ? m : FileDialogMode::Open;
+        install_drop();
+        return *this;
+    }
+    FileDialogMode mode() const { return mode_; }
+    // The chooser's title; "" uses the zone's title.
+    DropZone& set_dialog_title(std::string t) { dialog_title_ = std::move(t); return *this; }
+    DropZone& on_files(std::function<void(std::vector<std::string>)> f) {
+        on_files_ = std::move(f);
+        return *this;
+    }
+
+    // Opens the chooser now, as a click does. Its answer may come after this
+    // widget is gone: it is then dropped.
+    void browse() {
+        if (!ctx || !enabled) return;
+        FileDialogOptions o;
+        o.mode = mode_;
+        o.title = dialog_title_.empty() ? title_ : dialog_title_;
+        o.multiple = multiple_ && mode_ == FileDialogMode::Open;
+        if (!patterns_.empty() && mode_ == FileDialogMode::Open)
+            o.filters.push_back({title_.empty() ? "Files" : title_, patterns_});
+        std::weak_ptr<char> alive = alive_;
+        show_file_dialog(*ctx, std::move(o), [this, alive](std::vector<std::string> paths) {
+            if (!alive.expired()) deliver(std::move(paths));
+        });
+    }
+
+    // True while files are dragged over this zone.
+    bool drag_over() const { return ctx && ctx->file_drag_target() == this; }
+
+    bool focusable() const override { return true; }
+    bool paints_drop_highlight() const override { return true; }
+
+    Size measure(const Constraints& c) override {
+        float w = 0, h = 2 * kPad + kIcon;
+        if (ctx) {
+            Size ts = ctx->text_size(title_);
+            w = ts.w;
+            h += kGap + ts.h;
+            if (!hint_.empty()) {
+                Size hs = ctx->text_size(hint_, hint_opts(ctx->theme()));
+                w = std::fmax(w, hs.w);
+                h += 2.f + hs.h;
+            }
+        }
+        return c.clamp({std::fmax(w + 2 * kPad, 160.f), h});
+    }
+
+    void paint(const PaintEnv& env) const override {
+        const Theme& t = env.theme;
+        const bool over = drag_over() && enabled;
+        const float hv = enabled ? hover_.value : 0.f;
+        Color fill = t.surface.lerp(t.surface_alt, .5f * hv);
+        if (over) fill = t.surface.lerp(t.accent, .18f);
+        env.list.rect(bounds, fill, t.radius);
+        Color edge = over ? t.accent : t.border.lerp(t.accent, .6f * hv);
+        if (!enabled) edge = t.border.faded(.6f);
+        if (over) env.list.hollow_rect(bounds.inset(1.f), edge, 2.f, t.radius);
+        else paint_dashes(env, bounds.inset(.5f), edge, t.radius);
+
+        // Icon, title and hint, centred as a block.
+        float title_h = ctx ? ctx->text_metrics().line_height : 0.f;
+        float hint_h = ctx && !hint_.empty() ? ctx->text_metrics(hint_opts(t)).line_height + 2.f : 0.f;
+        float block = kIcon + kGap + title_h + hint_h;
+        float y = bounds.center().y - block * .5f;
+        Color ink = !enabled ? t.text_dim : over ? t.accent : t.text;
+        paint_icon(env.list, mode_ == FileDialogMode::Folder ? Icon::Folder : Icon::Upload,
+                   {bounds.center().x - kIcon * .5f, y, kIcon, kIcon},
+                   over ? t.accent : t.text_dim);
+        y += kIcon + kGap;
+        TextOpts o;
+        o.color = ink;
+        o.align = TextAlign::Center;
+        o.overflow = TextOverflow::Ellipsis;
+        Rect line{bounds.x + kPad * .5f, y, std::fmax(bounds.w - kPad, 0.f), title_h};
+        env.text_in(line, title_, o);
+        if (!hint_.empty()) {
+            TextOpts h = hint_opts(t);
+            h.align = TextAlign::Center;
+            h.overflow = TextOverflow::Ellipsis;
+            env.text_in({line.x, y + title_h + 2.f, line.w, hint_h}, hint_, h);
+        }
+    }
+
+    bool on_event(const Event& e) override {
+        switch (e.type) {
+        case Event::Type::MouseMove:
+            hover_.target = bounds.contains(e.pos) ? 1.f : 0.f;
+            return false;
+        case Event::Type::MouseLeave:
+            hover_.target = 0.f;
+            return false;
+        case Event::Type::MousePress:
+            return e.button == MouseLeft && enabled && bounds.contains(e.pos);
+        case Event::Type::Click:
+            if (e.button != MouseLeft || !enabled) return false;
+            browse();
+            return true;
+        case Event::Type::KeyPress:
+            if (focused && (e.key == Key::Enter || e.key == Key::Space)) {
+                browse();
+                return true;
+            }
+            return false;
+        default:
+            return false;
+        }
+    }
+
+    void tick(Time t) override { hover_.advance(t.dt); }
+
+    const char* widget_type() const override { return "DropZone"; }
+
+private:
+    static constexpr float kPad = 16.f, kIcon = 24.f, kGap = 6.f;
+
+    TextOpts hint_opts(const Theme& t) const {
+        TextOpts o;
+        o.size = t.small_font_px;
+        o.color = t.text_dim;
+        return o;
+    }
+
+    void install_drop() {
+        // Folder drops are checked on arrival; files by pattern.
+        std::vector<std::string> pats = mode_ == FileDialogMode::Folder
+                                            ? std::vector<std::string>{}
+                                            : patterns_;
+        on_drop_files([this](std::vector<std::string> paths) { deliver(std::move(paths)); },
+                      std::move(pats));
+    }
+
+    void deliver(std::vector<std::string> paths) {
+        if (mode_ == FileDialogMode::Folder) {
+            std::vector<std::string> dirs;
+            for (auto& p : paths) {
+                std::error_code ec;
+                const std::filesystem::path fp(std::u8string(p.begin(), p.end())); // UTF-8
+                if (std::filesystem::is_directory(fp, ec))
+                    dirs.push_back(std::move(p));
+            }
+            paths = std::move(dirs);
+        }
+        if (paths.empty()) return;
+        if (!multiple_) paths.resize(1);
+        if (on_files_) {
+            auto fn = on_files_; // the handler may remove this zone
+            fn(std::move(paths));
+        }
+    }
+
+    // A dashed outline: dashes along the straight edges, between the
+    // rounded corners.
+    static void paint_dashes(const PaintEnv& env, Rect r, Color c, float radius) {
+        const float dash = 6.f, gap = 4.f, w = 1.5f;
+        const float rad = std::fmin(radius, std::fmin(r.w, r.h) * .5f);
+        auto edge = [&](Vec2 a, Vec2 b) {
+            Vec2 d{b.x - a.x, b.y - a.y};
+            float len = std::sqrt(d.x * d.x + d.y * d.y);
+            if (len <= 0) return;
+            Vec2 u{d.x / len, d.y / len};
+            // Centre the pattern so both ends look alike.
+            float n = std::floor((len + gap) / (dash + gap));
+            if (n < 1) {
+                env.list.line(a, b, c, w);
+                return;
+            }
+            float off = (len - (n * dash + (n - 1) * gap)) * .5f;
+            for (float i = 0; i < n; ++i) {
+                float s = off + i * (dash + gap);
+                env.list.line({a.x + u.x * s, a.y + u.y * s},
+                              {a.x + u.x * (s + dash), a.y + u.y * (s + dash)}, c, w);
+            }
+        };
+        edge({r.x + rad, r.y}, {r.right() - rad, r.y});
+        edge({r.right(), r.y + rad}, {r.right(), r.bottom() - rad});
+        edge({r.right() - rad, r.bottom()}, {r.x + rad, r.bottom()});
+        edge({r.x, r.bottom() - rad}, {r.x, r.y + rad});
+    }
+
+    std::string title_, hint_ = "or click to browse", dialog_title_;
+    std::vector<std::string> patterns_;
+    bool multiple_ = false;
+    FileDialogMode mode_ = FileDialogMode::Open;
+    Anim hover_{0, 0, 15};
+    std::function<void(std::vector<std::string>)> on_files_;
+    std::shared_ptr<char> alive_ = std::make_shared<char>(); // browse() answers check it
 };
 
 } // namespace slikui

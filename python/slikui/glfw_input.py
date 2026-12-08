@@ -27,7 +27,13 @@ imports glfw (it is loaded on first use). Three levels, pick one:
 3. The ``--window`` mode of the shipped examples (slikui/examples/_window.py)
    creates a window and uses GlfwInput.
 
-``attach_services(ctx, win)`` wires the system clipboard and cursor shapes.
+Files dropped from the desktop come as ``slikui.FileDropEvent`` (from
+``drop_event``; GlfwInput queues them among the events, and ``handle``
+takes both). GLFW reports no drag before the drop, so nothing is
+highlighted while dragging.
+
+``attach_services(ctx, win)`` wires the system clipboard, cursor shapes and
+the system file chooser (used by ``slikui.show_file_dialog``).
 
 Coordinates: positions are GLFW cursor coordinates (window points, the
 logical space Context lays out in); ``framebuffer_size_event`` carries pixels.
@@ -163,6 +169,14 @@ def framebuffer_size_event(width, height):
     return _ev.frame_resize(width, height)
 
 
+def drop_event(window, paths):
+    """Files dropped on the window (set_drop_callback), at the cursor: GLFW
+    moves it to the drop point first."""
+    x, y = _g().get_cursor_pos(window)
+    return slikui.FileDropEvent(slikui.FileDropEvent.Kind.Drop, (x, y),
+                                [str(p) for p in paths if p])
+
+
 def focus_event(focused):
     """Focus out -> FocusLost (drags, hover, held keys cancel); focus in -> None."""
     return None if focused else _ev.focus_lost()
@@ -173,8 +187,13 @@ def focus_event(focused):
 _CURSOR_SHAPES = None
 
 
-def attach_services(ctx, window):
-    """System clipboard + cursor shapes for `window` on `ctx` (a Context)."""
+def attach_services(ctx, window, native_file_dialogs=True):
+    """System clipboard, cursor shapes and file chooser for `window` on `ctx`.
+
+    The chooser is the system's (Context.use_native_file_dialogs), kept over
+    `window` on Windows and macOS. Pass native_file_dialogs=False to keep
+    slikui's own FileBrowser.
+    """
     global _CURSOR_SHAPES
     glfw = _g()
     if _CURSOR_SHAPES is None:
@@ -202,12 +221,40 @@ def attach_services(ctx, window):
     ctx.set_cursor_host(on_cursor_shape)
     ctx.set_clipboard_source(clipboard_text)
     ctx.set_clipboard_sink(lambda text: glfw.set_clipboard_string(None, text))
+    if native_file_dialogs:
+        ctx.use_native_file_dialogs(_native_window(glfw, window))
+
+
+def _native_window(glfw, window):
+    """The HWND / NSWindow* behind `window` as an int (0 when unknown)."""
+    for name in ("get_win32_window", "get_cocoa_window"):
+        get = getattr(glfw, name, None)
+        if get is None:
+            continue
+        try:
+            handle = get(window)
+        except Exception:  # not this platform's GLFW
+            continue
+        if handle:
+            return int(handle)
+    return 0
 
 
 # -- GlfwInput -------------------------------------------------------------------------
 
+def _unwrap_drop(cb):
+    """pyGLFW's set_drop_callback returns its own ctypes wrapper of the
+    previous callback - cb_wrapper(window, count, c_paths, cbfun=yours) -
+    not the function you set. Return yours, so it can be called with
+    (window, paths) and set again."""
+    defaults = getattr(cb, "__defaults__", None)
+    if getattr(cb, "__name__", "") == "cb_wrapper" and defaults and callable(defaults[-1]):
+        return defaults[-1]
+    return cb
+
+
 _SETTERS = ("framebuffer_size", "window_focus", "mouse_button", "cursor_pos",
-            "scroll", "key", "char")
+            "scroll", "key", "char", "drop")
 
 
 class GlfwInput:
@@ -215,7 +262,8 @@ class GlfwInput:
 
     def __init__(self, window, target=None):
         """`target`: App / GlApp / Context (anything with handle(event)) to
-        deliver events to as GLFW reports them; None queues them (take())."""
+        deliver events to as GLFW reports them; None queues them (take()).
+        Dropped files arrive as FileDropEvents, in order with the events."""
         glfw = _g()
         self.window = window
         self.target = target
@@ -224,7 +272,8 @@ class GlfwInput:
         self._prev = {}
         for name in _SETTERS:
             setter = getattr(glfw, f"set_{name}_callback")
-            self._prev[name] = setter(window, getattr(self, f"_on_{name}"))
+            prev = setter(window, getattr(self, f"_on_{name}"))
+            self._prev[name] = _unwrap_drop(prev) if name == "drop" else prev
 
     def take(self):
         """Queued events (target=None), oldest first; empties the queue."""
@@ -298,3 +347,7 @@ class GlfwInput:
     def _on_char(self, w, codepoint):
         self._chain("char", w, codepoint)
         self._emit(char_event(codepoint))
+
+    def _on_drop(self, w, paths):
+        self._chain("drop", w, paths)
+        self._emit(drop_event(w, paths))

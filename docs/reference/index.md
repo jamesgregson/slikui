@@ -71,6 +71,7 @@ arguments they receive, see the table in [Callbacks](../guide/callbacks.md#every
 | `StatusBar` | status text + right-side widgets |
 | `LogView` | severity-colored autoscrolling console |
 | `FileBrowser` | real-directory Open/Save |
+| `DropZone` | drop files on it, or click to choose them |
 | `ImageView` | pan/zoom bitmap over a checkerboard |
 | `CompareView` | two images split by a draggable divider |
 

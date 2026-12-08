@@ -103,9 +103,52 @@ jobs:
           #include <slikui/backends/glfw/glfw_window.hpp>
           #include <slikui/backends/opengl/opengl.hpp>
           #include <slikui/backends/sdl/sdl_window.hpp>
-          #if !defined(SLIKUI_HAS_GLFW) || !defined(SLIKUI_HAS_SDL3)
+          #if !defined(SLIKUI_HAS_GLFW) || !defined(SLIKUI_HAS_SDL3) || !defined(SLIKUI_HAS_OPENGL)
           #error backend headers self-gated to empty: dev headers not found
           #endif
           int main() { return 0; }
           EOF
           clang++ -std=c++20 -Iinclude -I/tmp/SDL3/include -fsyntax-only /tmp/backends.cpp
+
+  # dist/slikui.hpp as users get it (tests/dist): two translation units
+  # including it, linked against a real GLFW, so the GLFW backend and its
+  # system file chooser compile AND link on every platform - with nothing
+  # but GLFW on the link line. Also with SLIKUI_NO_NATIVE_FILE_DIALOGS, which
+  # must keep the chooser and <windows.h> out. The programs run headless and
+  # never open the chooser (it would wait for a user).
+  dist:
+    name: dist/slikui.hpp + GLFW (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      # The single header is generated, and CI doesn't regenerate it: fail
+      # when the committed copy is stale.
+      - name: dist/slikui.hpp is up to date
+        if: runner.os == 'Linux'
+        run: python3 tools/amalgamate.py && git diff --exit-code -- dist/slikui.hpp
+
+      - name: GLFW (linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libglfw3-dev libgl-dev
+      - name: GLFW (macos)
+        if: runner.os == 'macOS'
+        run: brew install glfw
+      - name: GLFW (windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          "$VCPKG_INSTALLATION_ROOT/vcpkg" install glfw3:x64-windows
+          echo "DIST_CMAKE_ARGS=-DCMAKE_TOOLCHAIN_FILE=$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" >> "$GITHUB_ENV"
+
+      - name: configure
+        shell: bash
+        run: cmake -S tests/dist -B build-dist -DCMAKE_BUILD_TYPE=Release $DIST_CMAKE_ARGS
+      - name: build
+        run: cmake --build build-dist --config Release --parallel
+      - name: run
+        run: ctest --test-dir build-dist -C Release --output-on-failure

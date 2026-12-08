@@ -8,6 +8,7 @@
 #include "slikui/widgets/all.hpp"
 
 #include <cstdio>
+#include <string>
 #include <vector>
 
 using namespace slikui;
@@ -117,8 +118,79 @@ void mapping() {
 
 } // namespace
 
+SDL_Event drop_ev(Uint32 type, SDL_WindowID w, float x = 0, float y = 0,
+                  const char* data = nullptr) {
+    SDL_Event e{};
+    e.type = type;
+    e.drop.windowID = w;
+    e.drop.x = x;
+    e.drop.y = y;
+    e.drop.data = data;
+    return e;
+}
+
+// SDL drop events -> FileDropEvents (pure).
+void drop_collector() {
+    using K = FileDropEvent::Kind;
+    sdl::DropCollector c;
+    std::vector<FileDropEvent> out;
+    EXPECT(c.process(drop_ev(SDL_EVENT_DROP_BEGIN, 1), out) && out.empty());
+    EXPECT(c.process(drop_ev(SDL_EVENT_DROP_POSITION, 1, 10, 20), out));
+    EXPECT(c.process(drop_ev(SDL_EVENT_DROP_POSITION, 1, 10, 20), out)); // same point
+    EXPECT(c.process(drop_ev(SDL_EVENT_DROP_POSITION, 1, 30, 40), out));
+    EXPECT(out.size() == 2);
+    if (out.size() == 2)
+        EXPECT(out[0].kind == K::Over && out[0].pos.x == 10 && out[1].pos.y == 40);
+    out.clear();
+    EXPECT(c.process(drop_ev(SDL_EVENT_DROP_FILE, 1, 31, 41, "/a/one.png"), out));
+    EXPECT(c.process(drop_ev(SDL_EVENT_DROP_FILE, 1, 31, 41, "/a/two.txt"), out));
+    EXPECT(out.empty()); // collected until COMPLETE
+    EXPECT(c.process(drop_ev(SDL_EVENT_DROP_COMPLETE, 1, 31, 41), out));
+    EXPECT(out.size() == 1);
+    if (out.size() == 1) {
+        EXPECT(out[0].kind == K::Drop && out[0].pos.x == 31 && out[0].pos.y == 41);
+        EXPECT((out[0].paths == std::vector<std::string>{"/a/one.png", "/a/two.txt"}));
+    }
+
+    // The drag leaves (or only text is dropped): End, no paths.
+    out.clear();
+    c.process(drop_ev(SDL_EVENT_DROP_BEGIN, 1), out);
+    c.process(drop_ev(SDL_EVENT_DROP_POSITION, 1, 5, 5), out);
+    EXPECT(!c.process(drop_ev(SDL_EVENT_DROP_TEXT, 1, 5, 5, "hello"), out)); // not ours
+    c.process(drop_ev(SDL_EVENT_DROP_COMPLETE, 1), out);
+    EXPECT(out.size() == 2 && out.back().kind == K::End && out.back().paths.empty());
+
+    // Not drop events.
+    std::vector<Event> ev;
+    EXPECT(!c.process(motion(1, 1, 1, 0, 0), out));
+    EXPECT(!sdl::translate(drop_ev(SDL_EVENT_DROP_FILE, 1, 0, 0, "/f"), ev) && ev.empty());
+    EXPECT(sdl::event_window(drop_ev(SDL_EVENT_DROP_POSITION, 7)) == 7);
+}
+
+// SDL's filter strings for show_file_dialog options (pure).
+void dialog_filters() {
+    FileDialogOptions o;
+    o.filters = {{"Images", {"*.png", "*.JPG", "*.png"}},
+                 {"Archives", {"*.tar.gz", "backup_*.zip"}},
+                 {"", {"*.txt"}},
+                 {"Anything", {"*.png", "Makefile"}}};
+    sdl::DialogFilters f;
+    sdl::build_dialog_filters(o, f);
+    EXPECT(f.list.size() == 4);
+    if (f.list.size() != 4) return;
+    EXPECT(std::string(f.list[0].name) == "Images");
+    EXPECT(std::string(f.list[0].pattern) == "png;JPG");
+    EXPECT(std::string(f.list[1].pattern) == "tar.gz;zip");
+    EXPECT(std::string(f.list[2].name) == "txt"); // unnamed: its pattern
+    EXPECT(std::string(f.list[3].pattern) == "*");
+    sdl::build_dialog_filters(FileDialogOptions{}, f);
+    EXPECT(f.list.empty());
+}
+
 int main() {
     mapping(); // pure: runs even without a video driver
+    dialog_filters();
+    drop_collector();
 
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy"); // no GL, no display
     if (!SDL_Init(SDL_INIT_VIDEO)) {
@@ -193,6 +265,30 @@ int main() {
         in.dispatch(ctx);
         EXPECT(clicks == 1);
         EXPECT(ctx.wants_mouse(c));
+
+        // Dropped files through SdlInput: other windows' drops are skipped,
+        // the drag highlights the target, the drop reaches its handler.
+        std::vector<std::string> dropped;
+        go.on_drop_files([&](std::vector<std::string> p) { dropped = std::move(p); });
+        EXPECT(!in.process(drop_ev(SDL_EVENT_DROP_POSITION, idb, c.x, c.y)));
+        EXPECT(in.drops().empty());
+        EXPECT(in.process(drop_ev(SDL_EVENT_DROP_BEGIN, ida)));
+        EXPECT(in.process(drop_ev(SDL_EVENT_DROP_POSITION, ida, c.x, c.y)));
+        in.dispatch(ctx);
+        EXPECT(ctx.file_drag_target() == &go);
+        in.process(drop_ev(SDL_EVENT_DROP_FILE, ida, c.x, c.y, "/home/u/pic.png"));
+        in.process(drop_ev(SDL_EVENT_DROP_COMPLETE, ida, c.x, c.y));
+        EXPECT(in.drops().size() == 1);
+        in.dispatch(ctx);
+        EXPECT((dropped == std::vector<std::string>{"/home/u/pic.png"}));
+        EXPECT(ctx.file_drag_target() == nullptr && !ctx.file_drag_active());
+        EXPECT(in.drops().empty());
+
+        // attach_services installs SDL's chooser for show_file_dialog. (Not
+        // opened here: it would be a real, blocking system dialog.)
+        EXPECT(!ctx.file_dialog_host());
+        sdl::attach_services(ctx, a);
+        EXPECT(bool(ctx.file_dialog_host()));
         ctx.clear_tree();
     }
     EXPECT(!SDL_TextInputActive(a)); // SdlInput stopped what it started

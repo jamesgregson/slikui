@@ -7,6 +7,7 @@
 #include "slikui/text/default_font.hpp"
 #include "slikui/widgets/all.hpp"
 
+#include <cmath>
 #include <memory>
 #include <string>
 #include <vector>
@@ -313,6 +314,112 @@ TEST(keyboard_dropdown_destroyed_popup_is_not_reached) {
     f.ctx.set_focus(&dd);
     f.key(slikui::Key::Down); // closed again: steps the selection
     CHECK(dd.selected() == 0);
+}
+
+namespace {
+slikui::ScrollArea* popup_scroll(slikui::Dropdown& dd) {
+    slikui::ListView* l = dd.popup_list();
+    return l && l->parent ? dynamic_cast<slikui::ScrollArea*>(l->parent->parent) : nullptr;
+}
+bool shows(const slikui::Rect& outer, const slikui::Rect& r) {
+    return r.y >= outer.y - 0.5f && r.bottom() <= outer.bottom() + 0.5f;
+}
+} // namespace
+
+TEST(dropdown_short_list_does_not_scroll) {
+    Fixture f;
+    auto& dd = f.ctx.set_root<slikui::Column>().add<slikui::Dropdown>();
+    dd.set_items(items(4));
+    f.frame();
+    REQUIRE(f.has_font);
+    f.click(dd.bounds.center());
+    f.frame();
+    slikui::ScrollArea* sa = popup_scroll(dd);
+    REQUIRE(sa != nullptr);
+    CHECK(sa->max_scroll() == 0);
+    // The list fills the popup as it did without the ScrollArea.
+    const slikui::Rect pop = f.ctx.popup(0)->bounds;
+    CHECK(std::fabs(dd.popup_list()->bounds.h - (pop.h - 8)) < 0.5f);
+    CHECK(std::fabs(dd.popup_list()->bounds.w - (pop.w - 8)) < 0.5f);
+}
+
+TEST(dropdown_long_list_fits_the_window_and_scrolls) {
+    Fixture f; // 320 x 240: 30 rows do not fit
+    auto& dd = f.ctx.set_root<slikui::Column>().add<slikui::Dropdown>();
+    dd.set_items(items(30)).set_max_visible_items(0);
+    std::vector<size_t> picked;
+    dd.on_select([&](size_t i) { picked.push_back(i); });
+    f.frame();
+    REQUIRE(f.has_font);
+    f.click(dd.bounds.center());
+    f.frame();
+    REQUIRE(f.ctx.popup_count() == 1);
+    const slikui::Rect pop = f.ctx.popup(0)->bounds;
+    CHECK(pop.y >= 0 && pop.bottom() <= 240.5f);
+    slikui::ScrollArea* sa = popup_scroll(dd);
+    REQUIRE(sa != nullptr);
+    CHECK(sa->max_scroll() > 0);
+
+    // The wheel scrolls the list.
+    slikui::Event wheel{};
+    wheel.type = slikui::Event::Type::Scroll;
+    wheel.pos = pop.center();
+    wheel.scroll = {0, -3};
+    f.ctx.handle(wheel);
+    f.frame();
+    CHECK(sa->scroll_y() > 0);
+
+    // End reaches the last row, which scrolls into view and is clickable.
+    f.key(slikui::Key::End);
+    f.frame();
+    slikui::ListView* list = dd.popup_list();
+    REQUIRE(list != nullptr);
+    CHECK(list->selected() == 29);
+    CHECK(sa->scroll_y() == sa->max_scroll());
+    const slikui::Rect last = list->row_rect(29);
+    REQUIRE(shows(sa->bounds, last));
+    f.click(last.center());
+    f.frame();
+    CHECK(dd.selected() == 29);
+    CHECK((picked == std::vector<size_t>{29}));
+}
+
+TEST(dropdown_max_visible_items_and_opens_at_selection) {
+    Fixture f;
+    auto& dd = f.ctx.set_root<slikui::Column>().add<slikui::Dropdown>();
+    dd.set_items(items(30)).set_max_visible_items(5).set_selected(20);
+    CHECK(dd.max_visible_items() == 5);
+    f.frame();
+    REQUIRE(f.has_font);
+    f.click(dd.bounds.center());
+    f.frame();
+    slikui::ListView* list = dd.popup_list();
+    REQUIRE(list != nullptr);
+    slikui::ScrollArea* sa = popup_scroll(dd);
+    REQUIRE(sa != nullptr);
+    const float row_h = list->row_rect(0).h;
+    CHECK(std::fabs(sa->bounds.h - 5 * row_h) < 0.5f);
+    // The selected row is in view, and so it was before any tick.
+    CHECK(shows(sa->bounds, list->row_rect(20)));
+    // Home scrolls back to the top.
+    f.key(slikui::Key::Home);
+    f.frame();
+    CHECK(sa->scroll_y() == 0);
+    CHECK(shows(sa->bounds, list->row_rect(0)));
+}
+
+TEST(dropdown_opens_scrolled_before_first_paint) {
+    Fixture f;
+    auto& dd = f.ctx.set_root<slikui::Column>().add<slikui::Dropdown>();
+    dd.set_items(items(30)).set_selected(25);
+    f.frame();
+    REQUIRE(f.has_font);
+    // No frame between the open and the check: open_popup lays it out.
+    f.key(slikui::Key::Tab);
+    f.key(slikui::Key::Space);
+    slikui::ListView* list = dd.popup_list();
+    REQUIRE(list != nullptr);
+    CHECK(shows(popup_scroll(dd)->bounds, list->row_rect(25)));
 }
 
 // ---------------------------------------------------------------------------

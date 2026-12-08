@@ -36,6 +36,8 @@ INTERNAL_CPP = {
     "VecNEdit": "base of the Vec2Edit/Vec3Edit/Vec4Edit aliases",
     "TooltipLabel": "internal tooltip widget",
     "TooltipBox": "internal tooltip widget",
+    "MessageBoxA": "Windows-only alias of MessageBox (<windows.h> macro)",
+    "MessageBoxW": "Windows-only alias of MessageBox (<windows.h> macro)",
 }
 
 # Namespace-level names the docs may reference beyond widget classes.
@@ -48,6 +50,9 @@ CPP_EXTRAS = {
     "theme_presets", "apply_preset", "use_theme", "find_system_font",
     "shortcut_label", "find_system_font_face", "SystemFont", "paint_icon", "icon_name",
     "TextOpts", "TextAlign", "TextVAlign", "TextOverflow", "TextMetrics", "TextBlock",
+    "show_file_dialog", "FileDialogMode", "FileDialogOptions", "FileFilter",
+    "FileDialogDone", "FileDialogHost", "filter_extensions", "native",
+    "FileDropEvent", "glob_match", "path_file_name", "path_matches",
 }
 
 # Python-side modules referenced by name in prose (not part of __all__)

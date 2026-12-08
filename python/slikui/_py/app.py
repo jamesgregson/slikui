@@ -72,7 +72,12 @@ class App:
         self.ctx.tick(now, dt)
 
     def handle(self, event):
+        """An Event, or a FileDropEvent (GlfwInput / SdlInput queue both)."""
         self.ctx.handle(event)
+
+    def drop_files(self, pos, paths):
+        """Files dropped at pos (see Context.drop_files); True when taken."""
+        return self.ctx.drop_files(pos, list(paths))
 
     def render(self, clear=True):
         self.ctx.render(clear)
@@ -167,7 +172,12 @@ class GlApp:
         self.ctx.tick(now, dt)
 
     def handle(self, event):
+        """An Event, or a FileDropEvent (GlfwInput / SdlInput queue both)."""
         self.ctx.handle(event)
+
+    def drop_files(self, pos, paths):
+        """Files dropped at pos (see Context.drop_files); True when taken."""
+        return self.ctx.drop_files(pos, list(paths))
 
     def render(self, clear=True):
         """Draw into the bound framebuffer. clear=False: draw over the scene."""

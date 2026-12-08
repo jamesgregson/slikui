@@ -33,7 +33,7 @@ def window():
 def installed(win, name):
     setter = getattr(glfw, f"set_{name}_callback")
     cb = setter(win, None)
-    setter(win, cb)
+    setter(win, gi._unwrap_drop(cb) if name == "drop" else cb)  # pyGLFW wraps drops
     return cb
 
 
@@ -181,3 +181,52 @@ def test_attach_services_clipboard(window):
         assert "from-glfw" in field.text
     finally:
         app.close()
+
+
+def test_drop_callback_chains_and_delivers(window):
+    seen = []
+    glfw.set_drop_callback(window, lambda w, paths: seen.append(list(paths)))
+    sink = Sink()
+    inp = slikui.GlfwInput(window, sink)
+    try:
+        gi._unwrap_drop(installed(window, "drop"))(window, ["/tmp/a.png", "/tmp/b.txt"])
+        assert seen == [["/tmp/a.png", "/tmp/b.txt"]]  # the host's ran first
+        (d,) = sink.events
+        assert isinstance(d, slikui.FileDropEvent)
+        assert d.kind == slikui.FileDropEvent.Kind.Drop
+        assert list(d.paths) == ["/tmp/a.png", "/tmp/b.txt"]
+        x, y = glfw.get_cursor_pos(window)
+        assert (d.pos.x, d.pos.y) == (x, y)
+    finally:
+        inp.close()
+    gi._unwrap_drop(installed(window, "drop"))(window, ["/c"])
+    assert seen[-1] == ["/c"] and len(sink.events) == 1  # restored
+    glfw.set_drop_callback(window, None)
+
+
+def test_queued_drop_reaches_a_context(window):
+    ui = slikui.App(64, 64)
+    got = []
+    ui.ctx.on_files_dropped(lambda paths, pos: got.append(list(paths)))
+    with slikui.GlfwInput(window) as inp:
+        gi._unwrap_drop(installed(window, "drop"))(window, ["/x/y.z"])
+        inp.dispatch(ui)  # App.handle takes FileDropEvents too
+    assert got == [["/x/y.z"]]
+    ui.close()
+
+
+def test_drop_through_pyglfw_wrapper(window):
+    # What GLFW itself calls: pyGLFW's wrapper with (window, count, c_paths).
+    import ctypes
+    seen = []
+    glfw.set_drop_callback(window, lambda w, paths: seen.append(list(paths)))
+    sink = Sink()
+    with slikui.GlfwInput(window, sink):
+        c_paths = (ctypes.c_char_p * 2)("/tmp/\u00e9.png".encode(), b"/tmp/b")
+        installed(window, "drop")(window, 2, c_paths)
+    assert seen == [["/tmp/\u00e9.png", "/tmp/b"]]
+    assert list(sink.events[0].paths) == ["/tmp/\u00e9.png", "/tmp/b"]
+    # close() put the host's function back - not pyGLFW's wrapper of it.
+    gi._unwrap_drop(installed(window, "drop"))(window, ["/c"])
+    assert seen[-1] == ["/c"]
+    glfw.set_drop_callback(window, None)

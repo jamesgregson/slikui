@@ -228,3 +228,61 @@ def test_sdl_demo_smoke():
                               or "failed:" in r.stdout + r.stderr):
         pytest.skip(f"no SDL GL window here: {(r.stdout + r.stderr).strip()[-200:]}")
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+def drop(kind, win, x=0.0, y=0.0, data=None):
+    e = sdl3.SDL_Event()
+    e.type = kind
+    e.drop.windowID, e.drop.x, e.drop.y = win, x, y
+    if data is not None:
+        e.drop.data = data
+    return e
+
+
+def test_drop_collector():
+    K = slikui.FileDropEvent.Kind
+    c = si.DropCollector()
+    assert c.process(drop(sdl3.SDL_EVENT_DROP_BEGIN, 1)) == []
+    over = c.process(drop(sdl3.SDL_EVENT_DROP_POSITION, 1, 10, 20))
+    assert len(over) == 1 and over[0].kind == K.Over and over[0].pos.x == 10
+    assert c.process(drop(sdl3.SDL_EVENT_DROP_POSITION, 1, 10, 20)) == []  # same point
+    assert c.process(drop(sdl3.SDL_EVENT_DROP_FILE, 1, 11, 21, b"/a/one.png")) == []
+    assert c.process(drop(sdl3.SDL_EVENT_DROP_FILE, 1, 11, 21, b"/a/two.txt")) == []
+    (d,) = c.process(drop(sdl3.SDL_EVENT_DROP_COMPLETE, 1, 11, 21))
+    assert d.kind == K.Drop and list(d.paths) == ["/a/one.png", "/a/two.txt"]
+    assert (d.pos.x, d.pos.y) == (11, 21)
+    # Text only / the drag left: End.
+    c.process(drop(sdl3.SDL_EVENT_DROP_BEGIN, 1))
+    assert c.process(drop(sdl3.SDL_EVENT_DROP_TEXT, 1, 0, 0, b"hi")) is None
+    (end,) = c.process(drop(sdl3.SDL_EVENT_DROP_COMPLETE, 1))
+    assert end.kind == K.End and not list(end.paths)
+    assert c.process(motion(1, 1, 1)) is None
+    assert si.translate(drop(sdl3.SDL_EVENT_DROP_FILE, 1, 0, 0, b"/f")) == []
+    assert si.event_window(drop(sdl3.SDL_EVENT_DROP_POSITION, 7)) == 7
+    assert not si.is_pointer(d)
+
+
+def test_sdl_input_delivers_drops(windows):
+    a, b = windows
+    ida, idb = sdl3.SDL_GetWindowID(a), sdl3.SDL_GetWindowID(b)
+    ui = slikui.App(300, 200)
+    root = ui.set_root(slikui.Column, padding=10)
+    btn = root.add(slikui.Button, "Drop")
+    got = []
+    btn.on_drop_files(lambda p: got.append(list(p)))
+    ui.tick(0.0, 1 / 60)
+    r = btn.bounds
+    cx, cy = r.x + r.w / 2, r.y + r.h / 2
+    inp = slikui.SdlInput(a, ui)
+    try:
+        assert not inp.process(drop(sdl3.SDL_EVENT_DROP_POSITION, idb, cx, cy))
+        assert inp.process(drop(sdl3.SDL_EVENT_DROP_BEGIN, ida))
+        assert inp.process(drop(sdl3.SDL_EVENT_DROP_POSITION, ida, cx, cy))
+        assert ui.ctx.file_drag_target is btn
+        inp.process(drop(sdl3.SDL_EVENT_DROP_FILE, ida, cx, cy, b"/home/u/pic.png"))
+        inp.process(drop(sdl3.SDL_EVENT_DROP_COMPLETE, ida, cx, cy))
+        assert got == [["/home/u/pic.png"]]
+        assert ui.ctx.file_drag_target is None
+    finally:
+        inp.close()
+        ui.close()

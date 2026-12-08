@@ -24,7 +24,14 @@ its queue (``SDL_PollEvent``) rather than callbacks, so the levels are:
            if not inp.process(ev):
                my_app(ev)            # quit, gamepads, other windows, ...
 
-``attach_services(ctx)`` wires the system clipboard and cursor shapes.
+Files dragged in from the desktop: SDL sends one DROP_FILE per file between
+DROP_BEGIN and DROP_COMPLETE, and DROP_POSITION while dragging.
+``translate`` leaves these alone; ``DropCollector`` (which SdlInput uses)
+turns them into ``slikui.FileDropEvent``s - drag positions, so the target
+is highlighted, and one drop with every path. Dropped text is not handled.
+
+``attach_services(ctx)`` wires the system clipboard, cursor shapes and the
+system file chooser (used by ``slikui.show_file_dialog``).
 
 Coordinates: SDL3 reports mouse positions in window coordinates (points),
 the logical space Context lays out in; FrameResize carries framebuffer
@@ -119,9 +126,10 @@ def map_button(button):
 
 
 def is_pointer(e):
-    """True for slikui pointer events (route them with ctx.wants_mouse)."""
-    return e.type in (EventType.MouseMove, EventType.MousePress,
-                      EventType.MouseRelease, EventType.Scroll)
+    """True for slikui pointer events (route them with ctx.wants_mouse).
+    False for FileDropEvents."""
+    return getattr(e, "type", None) in (EventType.MouseMove, EventType.MousePress,
+                                        EventType.MouseRelease, EventType.Scroll)
 
 
 def event_window(ev):
@@ -137,6 +145,8 @@ def event_window(ev):
         return ev.key.windowID
     if t == s.SDL_EVENT_TEXT_INPUT:
         return ev.text.windowID
+    if t in _drop_types():
+        return ev.drop.windowID
     if s.SDL_EVENT_WINDOW_FIRST <= t <= s.SDL_EVENT_WINDOW_LAST:
         return ev.window.windowID
     return 0
@@ -184,13 +194,62 @@ def translate(ev):
     return []
 
 
+# -- file drops --------------------------------------------------------------------
+
+def _drop_types():
+    s = _s()
+    return (s.SDL_EVENT_DROP_BEGIN, s.SDL_EVENT_DROP_FILE, s.SDL_EVENT_DROP_TEXT,
+            s.SDL_EVENT_DROP_COMPLETE, s.SDL_EVENT_DROP_POSITION)
+
+
+class DropCollector:
+    """SDL drop events -> slikui.FileDropEvents: DROP_POSITION -> Over
+    (repeats at the same point skipped), DROP_FILE paths collected, and
+    DROP_COMPLETE -> one Drop with them, or End when none came (the drag
+    left the window, or only text was dropped)."""
+
+    def __init__(self):
+        self._files = []
+        self._pos = None
+
+    def process(self, ev):
+        """Feed one event. Returns None when it is not a file drag event
+        (DROP_TEXT included), else the FileDropEvents it produced (maybe [])."""
+        s, t, K = _s(), ev.type, slikui.FileDropEvent.Kind
+        if t == s.SDL_EVENT_DROP_BEGIN:
+            self._files, self._pos = [], None
+            return []
+        if t == s.SDL_EVENT_DROP_POSITION:
+            p = (ev.drop.x, ev.drop.y)
+            out = [] if p == self._pos else [slikui.FileDropEvent(K.Over, p)]
+            self._pos = p
+            return out
+        if t == s.SDL_EVENT_DROP_FILE:
+            raw = ev.drop.data
+            if raw:
+                self._files.append(raw.decode("utf-8", "replace")
+                                   if isinstance(raw, bytes) else str(raw))
+            self._pos = (ev.drop.x, ev.drop.y)
+            return []
+        if t == s.SDL_EVENT_DROP_COMPLETE:
+            files, self._files = self._files, []
+            pos, self._pos = self._pos or (0.0, 0.0), None
+            return [slikui.FileDropEvent(K.Drop if files else K.End, pos, files)]
+        return None
+
+
 # -- host services -------------------------------------------------------------------
 
 _CURSORS = {}
 
 
-def attach_services(ctx):
-    """System clipboard + cursor shapes on `ctx` (SDL's are global)."""
+def attach_services(ctx, native_file_dialogs=True):
+    """System clipboard, cursor shapes and file chooser on `ctx`.
+
+    The chooser is slikui's native one (Context.use_native_file_dialogs),
+    not SDL's: PySDL3's dialog callback would cross threads into Python.
+    Pass native_file_dialogs=False to keep slikui's own FileBrowser.
+    """
     s, C = _s(), slikui.Cursor
     shapes = {C.IBeam: s.SDL_SYSTEM_CURSOR_TEXT, C.Hand: s.SDL_SYSTEM_CURSOR_POINTER,
               C.Grab: s.SDL_SYSTEM_CURSOR_MOVE, C.Crosshair: s.SDL_SYSTEM_CURSOR_CROSSHAIR,
@@ -217,6 +276,8 @@ def attach_services(ctx):
     ctx.set_cursor_host(on_cursor_shape)
     ctx.set_clipboard_source(clipboard_text)
     ctx.set_clipboard_sink(set_clipboard)
+    if native_file_dialogs:
+        ctx.use_native_file_dialogs()
 
 
 # -- SdlInput ---------------------------------------------------------------------------
@@ -232,22 +293,25 @@ class SdlInput:
         self.window_id = s.SDL_GetWindowID(window)
         self.target = target
         self.events = []
+        self._drops = DropCollector()
         s.SDL_StartTextInput(window)  # SDL3 sends TEXT_INPUT only while active
         self._open = True
 
     def process(self, ev):
         """Translate one polled event if it belongs to this window. Returns
-        whether slikui used it (False: another window's, or not UI input)."""
+        whether slikui used it (False: another window's, or not UI input).
+        File drags become FileDropEvents, in order with the events."""
         w = event_window(ev)
         if w and w != self.window_id:
             return False
-        out = translate(ev)
+        drops = self._drops.process(ev)
+        out = drops if drops is not None else translate(ev)
         for e in out:
             if self.target is not None:
                 self.target.handle(e)
             else:
                 self.events.append(e)
-        return bool(out)
+        return drops is not None or bool(out)
 
     def take(self):
         """Queued events (target=None), oldest first; empties the queue."""

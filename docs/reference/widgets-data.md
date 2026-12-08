@@ -48,9 +48,14 @@ click - the screenshot shows it after a simulated press:
 | `ListView::on_select` | `(std::function<void(size_t)>)` |
 | `ListView::on_activate` | `(std::function<void(size_t)>)` - double-click (after `on_select`), or Enter / Space on the selection |
 | `ListView::set_single_click_activate` | `(bool)` - a single click activates too (pick lists) |
+| `ListView::set_multi_select` | `(bool)` - Ctrl/Cmd-click toggles a row, Shift-click selects a range, Shift + move keys extend it, Ctrl/Cmd+A selects all. `selected()` is then the lead row |
+| `ListView::selection` / `set_selection` | `() -> std::vector<size_t>` (ascending) / `(std::vector<size_t> rows)` - the last row given becomes the lead |
+| `ListView::is_selected` | `(size_t row) -> bool` |
+| `ListView::on_selection_change` | `(std::function<void(std::vector<size_t>)>)` - the user changed which rows are selected (either mode) |
 | `Tabs::set_tabs` | `(std::vector<std::string>)` |
 | `Tabs::set_selected` / `on_change` | tab index |
 | `Dropdown::set_items` / `set_placeholder` / `set_selected` / `on_select` | like ListView |
+| `Dropdown::set_max_visible_items` | `(size_t)` - rows the popup shows before it scrolls (default 12; 0: as many as the window fits). The popup opens with the selected row in view |
 | `Dropdown::popup_list` | `() -> ListView*` - the open popup's list, null while closed |
 
 Keyboard, when focused:
